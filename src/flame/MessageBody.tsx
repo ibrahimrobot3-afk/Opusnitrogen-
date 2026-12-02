@@ -20,9 +20,9 @@ import {
   HelpCircle,
   Layers,
   Loader2,
-  Mail,
   Maximize2,
   Moon,
+  Pause,
   Pencil,
   Play,
   RotateCcw,
@@ -76,18 +76,6 @@ interface MessageBodyProps {
   };
   referenceImgUrl?: string;
   activeArtifactId?: string | null;
-  needsGmailConnect?: { originalPrompt: string; reason?: string };
-  onConnectGmail?: (originalPrompt: string) => Promise<void>;
-  needsAppConnect?: {
-    provider: "google" | "microsoft" | "apple";
-    originalPrompt: string;
-    reason?: string;
-    appsLabel?: string;
-  };
-  onConnectApp?: (
-    provider: "google" | "microsoft" | "apple",
-    originalPrompt: string
-  ) => Promise<void>;
   onOpenArtifact: (artifact: ArtifactItem) => void;
   onOpenEditor: (blob: Blob) => void;
   onPromptAction?: (prompt: string, overrideMode?: FlameMode) => void;
@@ -454,13 +442,55 @@ interface SandboxRunResult {
   compiledOk?: boolean;
 }
 
+function stripBalancedTypeDecls(src: string): string {
+  const declRe = /^[ \t]*(?:export[ \t]+)?(?:interface|type)[ \t]+\w+(?:<[^>\n]+>)?[^{;\n]*(?:\{|;)/gm;
+  let out = "";
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(src)) !== null) {
+    out += src.slice(cursor, m.index);
+    const matchText = m[0];
+    if (matchText.endsWith(";")) {
+      cursor = declRe.lastIndex;
+      continue;
+    }
+    let i = declRe.lastIndex;
+    let depth = 1;
+    let inStr: string | null = null;
+    while (i < src.length && depth > 0) {
+      const ch = src[i];
+      if (inStr) {
+        if (ch === "\\" && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === inStr) inStr = null;
+      } else {
+        if (ch === "'" || ch === '"' || ch === "`") {
+          inStr = ch;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+        }
+      }
+      i++;
+    }
+    if (src[i] === ";") i++;
+    cursor = i;
+    declRe.lastIndex = i;
+  }
+  out += src.slice(cursor);
+  return out;
+}
+
 function cleanTsForEval(src: string): string {
   let s = src;
   s = s.replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?/gm, "");
   s = s.replace(/^\s*import\s+['"][^'"]+['"];?/gm, "");
   s = s.replace(/^\s*(?:export\s+)?declare\s+[\s\S]*?;$/gm, "");
-  s = s.replace(/^\s*(?:export\s+)?interface\s+\w+(?:<[^>]+>)?(?:\s+extends\s+[^{]+)?\s*\{[\s\S]*?\}/gm, "");
-  s = s.replace(/^\s*(?:export\s+)?type\s+\w+(?:<[^>]+>)?\s*=\s*(?:\{[\s\S]*?\}|[^;\n]+);/gm, "");
+  s = stripBalancedTypeDecls(s);
+  s = s.replace(/^\s*(?:export\s+)?type\s+\w+(?:<[^>]+>)?\s*=\s*[^;\n]+;/gm, "");
   s = s.replace(
     /^\s*(?:export\s+)?(?:const\s+)?enum\s+(\w+)\s*\{([\s\S]*?)\}/gm,
     (_m, name, body: string) => {
@@ -1504,6 +1534,147 @@ function GeneratedVideoCard({
   video?: GeneratedVideoData;
   onRetry?: () => void;
 }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [playing, setPlaying] = useState(true);
+  const [progress, setProgress] = useState(0);
+  const [recording, setRecording] = useState(false);
+  const [runtimeErr, setRuntimeErr] = useState<string | null>(null);
+  const progressRef = useRef(0);
+  progressRef.current = progress;
+
+  const isPortrait = video?.aspectRatio === "9:16";
+  const width = isPortrait ? 540 : 960;
+  const height = isPortrait ? 960 : 540;
+  const durationSec = video?.durationSec || Number.parseInt(video?.duration || "6", 10) || 6;
+
+  const compiledDraw = useMemo(() => {
+    if (!video?.drawFrameBody) return null;
+    try {
+      const fn = new Function(
+        "ctx",
+        "width",
+        "height",
+        "progress",
+        "timeSec",
+        "aspectRatio",
+        "window",
+        "document",
+        "fetch",
+        "XMLHttpRequest",
+        "WebSocket",
+        "localStorage",
+        "sessionStorage",
+        "eval",
+        "Function",
+        "globalThis",
+        `"use strict";\n${video.drawFrameBody}`
+      ) as (
+        ctx: CanvasRenderingContext2D,
+        w: number,
+        h: number,
+        p: number,
+        t: number,
+        ar: string
+      ) => void;
+      return fn;
+    } catch (err) {
+      setRuntimeErr(err instanceof Error ? err.message : "Could not compile motion scene.");
+      return null;
+    }
+  }, [video?.drawFrameBody]);
+
+  useEffect(() => {
+    if (!compiledDraw || !canvasRef.current || video?.status !== "completed") return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let rafId = 0;
+    let lastMs = performance.now();
+
+    const renderAt = (p: number) => {
+      try {
+        ctx.save();
+        compiledDraw(ctx, width, height, p, p * durationSec, video.aspectRatio || "16:9");
+        ctx.restore();
+      } catch (err) {
+        ctx.restore();
+        setRuntimeErr(err instanceof Error ? err.message : "Motion frame render error.");
+        setPlaying(false);
+      }
+    };
+
+    renderAt(progressRef.current);
+
+    if (!playing) return;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - lastMs) / 1000));
+      lastMs = now;
+      const next = (progressRef.current + dt / Math.max(1, durationSec)) % 1;
+      progressRef.current = next;
+      setProgress(next);
+      renderAt(next);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [compiledDraw, playing, width, height, durationSec, video?.aspectRatio, video?.status]);
+
+  const handleDownloadWebm = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !compiledDraw || recording) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    if (typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
+      setRuntimeErr("WebM export is not supported in this browser.");
+      return;
+    }
+
+    setRecording(true);
+    setPlaying(false);
+    try {
+      const stream = canvas.captureStream(30);
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+        ? "video/webm;codecs=vp9"
+        : "video/webm";
+      const recorder = new MediaRecorder(stream, { mimeType });
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      const stopped = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => resolve(new Blob(chunks, { type: "video/webm" }));
+      });
+
+      recorder.start();
+      const totalFrames = Math.max(30, Math.round(durationSec * 30));
+      for (let f = 0; f < totalFrames; f++) {
+        const p = f / totalFrames;
+        progressRef.current = p;
+        setProgress(p);
+        ctx.save();
+        compiledDraw(ctx, width, height, p, p * durationSec, video?.aspectRatio || "16:9");
+        ctx.restore();
+        await new Promise((r) => setTimeout(r, 1000 / 30));
+      }
+      recorder.stop();
+      const blob = await stopped;
+      const safeTitle = (video?.title || "opus-motion-video")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      downloadBlob(`${safeTitle || "opus-motion-video"}.webm`, blob);
+    } catch (err) {
+      setRuntimeErr(err instanceof Error ? err.message : "Could not export WebM video.");
+    } finally {
+      setRecording(false);
+      setPlaying(true);
+    }
+  };
+
   if (!video) return null;
 
   if (video.status === "generating") {
@@ -1513,15 +1684,15 @@ function GeneratedVideoCard({
           <Loader2 className="h-4 w-4 animate-spin text-(--accent) shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-(--ink)">
-              Generating MP4 video with Veo (Omni Flash)…
+              Synthesizing free 60fps Canvas Motion Video…
             </div>
             <div className="text-xs text-(--muted)">
-              {video.statusMessage || "Rendering frames and encoding 720p MP4"} · {video.aspectRatio || "16:9"} · {video.duration || "8s"}
+              {video.statusMessage || "Choreographing procedural lighting, particles & motion layers (Gemini 4 Flash Free)"} · {video.aspectRatio || "16:9"} · {video.duration || "6s"}
             </div>
           </div>
         </div>
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-(--field)">
-          <div className="h-full w-2/3 animate-pulse rounded-full bg-(--accent)" />
+          <div className="h-full w-2/3 rounded-full bg-(--accent) transition-all duration-500" />
         </div>
         <div className="text-xs text-(--muted) truncate">
           Prompt: {video.prompt}
@@ -1531,25 +1702,14 @@ function GeneratedVideoCard({
   }
 
   if (video.status === "failed") {
-    const label =
-      video.errorType === "quota"
-        ? "Quota / Rate Limit"
-        : video.errorType === "auth"
-        ? "Paid API Key Required"
-        : video.errorType === "safety"
-        ? "Safety Filter Block"
-        : video.errorType === "timeout"
-        ? "Generation Timed Out"
-        : "Video Generation Error";
-
     return (
       <div className="flame-glass my-3 rounded-[22px] border border-rose-500/35 bg-rose-500/5 p-4 space-y-2.5">
         <div className="flex items-start gap-2.5">
           <AlertTriangle className="mt-0.5 h-4 w-4 text-rose-500 shrink-0" />
           <div className="min-w-0 flex-1 space-y-1">
-            <div className="text-sm font-semibold text-(--ink)">{label}</div>
+            <div className="text-sm font-semibold text-(--ink)">Motion Scene Synthesis Error</div>
             <p className="text-xs leading-relaxed text-(--muted)">
-              {video.error || "Unable to generate video."}
+              {video.error || "Unable to synthesize motion video."}
             </p>
           </div>
         </div>
@@ -1558,10 +1718,10 @@ function GeneratedVideoCard({
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex items-center gap-1.5 rounded-full bg-(--accent) px-3.5 py-1.5 text-xs font-semibold text-(--accent-ink) hover:opacity-90 transition-opacity"
+              className="inline-flex items-center gap-1.5 rounded-full bg-(--accent) px-3.5 py-1.5 text-xs font-semibold text-(--accent-ink) hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Retry Video
+              Retry Scene
             </button>
           </div>
         )}
@@ -1569,32 +1729,139 @@ function GeneratedVideoCard({
     );
   }
 
+  // Legacy saved MP4 link fallback
+  if (!video.drawFrameBody && video.videoUrl) {
+    return (
+      <div className="flame-glass my-3 rounded-[22px] border border-(--hairline) p-3 space-y-2.5">
+        <div className="overflow-hidden rounded-[16px] bg-black">
+          <video
+            src={video.videoUrl}
+            controls
+            playsInline
+            preload="metadata"
+            className="block max-h-[440px] w-full object-contain mx-auto"
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-2 min-w-0 text-xs text-(--muted)">
+            <Film className="h-3.5 w-3.5 text-(--accent) shrink-0" />
+            <span className="truncate">{video.prompt}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flame-glass my-3 rounded-[22px] border border-(--hairline) p-3 space-y-2.5">
-      <div className="overflow-hidden rounded-[16px] bg-black">
-        <video
-          src={video.videoUrl}
-          controls
-          playsInline
-          preload="metadata"
-          className="block max-h-[440px] w-full object-contain mx-auto"
+    <div className="flame-glass my-3 rounded-[22px] border border-(--hairline) p-3 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Film className="h-4 w-4 text-(--accent) shrink-0" />
+            <span className="text-sm font-semibold text-(--ink) truncate">
+              {video.title || "opusAi Motion Studio Scene"}
+            </span>
+            <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-500 whitespace-nowrap shrink-0">
+              Free · {video.aspectRatio || "16:9"} · {durationSec}s
+            </span>
+          </div>
+          {video.summary && (
+            <p className="mt-0.5 text-xs text-(--muted) leading-snug">{video.summary}</p>
+          )}
+        </div>
+        {Array.isArray(video.palette) && video.palette.length > 0 && (
+          <div className="flex items-center gap-1 shrink-0" title="Scene color palette">
+            {video.palette.map((c, idx) => (
+              <span
+                key={`${c}-${idx}`}
+                className="h-3.5 w-3.5 rounded-full border border-white/20"
+                style={{ backgroundColor: c }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="overflow-hidden rounded-[16px] border border-(--hairline) bg-black flex items-center justify-center">
+        <canvas
+          ref={canvasRef}
+          width={width}
+          height={height}
+          className={`block w-full ${isPortrait ? "max-w-[340px]" : "max-h-[430px]"} h-auto object-contain`}
         />
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex items-center gap-2 min-w-0 text-xs text-(--muted)">
-          <Film className="h-3.5 w-3.5 text-(--accent) shrink-0" />
-          <span className="truncate">{video.prompt}</span>
+
+      {runtimeErr && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-400">
+          {runtimeErr}
         </div>
-        {video.videoUrl && (
-          <a
-            href={`${video.videoUrl}?download=1`}
-            download="opus-video.mp4"
-            className="inline-flex items-center gap-1.5 rounded-full bg-(--accent) px-3.5 py-1.5 text-xs font-semibold text-(--accent-ink) hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download MP4
-          </a>
-        )}
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 px-1">
+        <button
+          type="button"
+          onClick={() => setPlaying((p) => !p)}
+          disabled={recording}
+          className="inline-flex items-center gap-1.5 rounded-full border border-(--gl) bg-(--field) px-3 py-1.5 text-xs font-medium text-(--ink) hover:bg-(--field-active) whitespace-nowrap shrink-0"
+        >
+          {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+          <span>{playing ? "Pause" : "Play"}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            progressRef.current = 0;
+            setProgress(0);
+            setPlaying(true);
+          }}
+          disabled={recording}
+          className="inline-flex items-center gap-1 rounded-full border border-(--gl) bg-(--field) px-3 py-1.5 text-xs font-medium text-(--muted) hover:text-(--ink) whitespace-nowrap shrink-0"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          <span>Restart</span>
+        </button>
+
+        <input
+          type="range"
+          min={0}
+          max={1000}
+          value={Math.round(progress * 1000)}
+          aria-label="Timeline scrubber"
+          onChange={(e) => {
+            const p = Number(e.target.value) / 1000;
+            setPlaying(false);
+            progressRef.current = p;
+            setProgress(p);
+            if (compiledDraw && canvasRef.current) {
+              const ctx = canvasRef.current.getContext("2d");
+              if (ctx) {
+                try {
+                  ctx.save();
+                  compiledDraw(ctx, width, height, p, p * durationSec, video.aspectRatio || "16:9");
+                  ctx.restore();
+                } catch {
+                  ctx.restore();
+                }
+              }
+            }
+          }}
+          className="min-w-[110px] flex-1 accent-(--accent)"
+        />
+
+        <span className="flame-mono text-[11px] text-(--muted) tabular-nums shrink-0">
+          {(progress * durationSec).toFixed(1)}s / {durationSec.toFixed(1)}s
+        </span>
+
+        <button
+          type="button"
+          onClick={() => void handleDownloadWebm()}
+          disabled={recording}
+          className="inline-flex items-center gap-1.5 rounded-full bg-(--accent) px-3.5 py-1.5 text-xs font-semibold text-(--accent-ink) hover:opacity-90 disabled:opacity-60 whitespace-nowrap shrink-0"
+        >
+          {recording ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+          <span>{recording ? "Encoding WebM…" : "Download WebM"}</span>
+        </button>
       </div>
     </div>
   );
@@ -1897,127 +2164,8 @@ function SvgCard({
   );
 }
 
-function AppConnectCard({
-  provider,
-  appsLabel,
-  prompt,
-  reason,
-  onConnect,
-}: {
-  provider: "google" | "microsoft" | "apple";
-  appsLabel?: string;
-  prompt: string;
-  reason?: string;
-  onConnect: () => Promise<void>;
-}) {
-  const [connecting, setConnecting] = useState(false);
-  const [connectErr, setConnectErr] = useState<string | null>(null);
-
-  const handleConnect = async () => {
-    if (connecting) return;
-    setConnecting(true);
-    setConnectErr(null);
-    try {
-      await onConnect();
-    } catch (err) {
-      setConnectErr(
-        err instanceof Error
-          ? err.message
-          : "Could not complete app connection."
-      );
-      setConnecting(false);
-    }
-  };
-
-  const title =
-    provider === "microsoft"
-      ? "Connect Microsoft 365"
-      : provider === "apple"
-      ? "Connect Apple Mail & Messages"
-      : `Connect ${appsLabel || "Google Workspace"}`;
-
-  const defaultReason =
-    provider === "microsoft"
-      ? "Connect Outlook Mail, Calendar, OneDrive, and Microsoft Teams messages so opusAi can read your Microsoft 365 info."
-      : provider === "apple"
-      ? "Connect iCloud Mail via Apple App-Specific Password or import Apple Messages exports so opusAi can answer with your real messages."
-      : "Sign in with Google to grant read-only access to Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, Contacts, Forms, Meet & Classroom.";
-
-  return (
-    <div className="flame-glass my-2.5 rounded-2xl border border-(--accent)/30 p-4 space-y-3">
-      <div className="flex items-start gap-3">
-        <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-(--accent)/15 text-(--accent)">
-          <Mail className="h-4 w-4" />
-        </div>
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="text-sm font-semibold text-(--ink)">{title}</div>
-          <p className="text-xs leading-relaxed text-(--muted)">
-            {reason || defaultReason}
-          </p>
-        </div>
-      </div>
-
-      {connectErr && (
-        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">
-          {connectErr}
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        {provider === "google" ? (
-          <button
-            type="button"
-            disabled={connecting}
-            onClick={() => void handleConnect()}
-            className="inline-flex items-center gap-2.5 rounded-xl border border-[#747775]/40 bg-white px-4 py-2 text-xs font-medium text-[#1f1f1f] shadow-sm transition hover:bg-[#f8fafd] disabled:opacity-60"
-          >
-            {connecting ? (
-              <Loader2 className="h-4 w-4 animate-spin text-[#1f1f1f]" />
-            ) : (
-              <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
-                <path
-                  fill="#EA4335"
-                  d="M12 5.04c1.64 0 3.12.56 4.28 1.66l3.2-3.2C17.54 1.69 15.01.6 12 .6 7.54.6 3.71 3.16 1.85 6.89l3.73 2.9C6.46 7.12 9 5.04 12 5.04Z"
-                />
-                <path
-                  fill="#4285F4"
-                  d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.72 2.89c2.17-2 3.7-4.95 3.7-8.71Z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.58 14.21a6.94 6.94 0 0 1 0-4.42L1.85 6.89a11.41 11.41 0 0 0 0 10.22l3.73-2.9Z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 23.4c3.24 0 5.95-1.07 7.94-2.91l-3.72-2.89c-1.07.72-2.44 1.15-4.22 1.15-3.25 0-6-2.19-6.98-5.14l-3.73 2.9C3.71 20.84 7.54 23.4 12 23.4Z"
-                />
-              </svg>
-            )}
-            <span>{connecting ? "Connecting Google…" : "Sign in with Google"}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled={connecting}
-            onClick={() => void handleConnect()}
-            className="flame-send inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
-          >
-            {connecting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>
-              {provider === "microsoft"
-                ? connecting
-                  ? "Connecting Microsoft…"
-                  : "Connect Microsoft 365"
-                : "Open Apple Mail & Messages Setup"}
-            </span>
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function useSmoothStreamText(
+  msgId: string,
   text: string,
   streaming: boolean | undefined,
   onRevealProgress?: () => void
@@ -2027,10 +2175,24 @@ function useSmoothStreamText(
   );
   const targetRef = useRef(text);
   const displayedRef = useRef(streaming ? 0 : text.length);
+  const lastMsgIdRef = useRef(msgId);
   const rafIdRef = useRef<number | null>(null);
   const onProgressRef = useRef(onRevealProgress);
   targetRef.current = text;
   onProgressRef.current = onRevealProgress;
+
+  useEffect(() => {
+    if (lastMsgIdRef.current !== msgId) {
+      lastMsgIdRef.current = msgId;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      const resetLen = streaming ? 0 : text.length;
+      displayedRef.current = resetLen;
+      setDisplayedLen(resetLen);
+    }
+  }, [msgId, streaming, text.length]);
 
   useEffect(() => {
     if (!streaming) {
@@ -2087,7 +2249,7 @@ function useSmoothStreamText(
       };
       rafIdRef.current = requestAnimationFrame(tick);
     }
-  }, [streaming, text]);
+  }, [streaming, text, msgId]);
 
   useEffect(() => {
     return () => {
@@ -2120,10 +2282,6 @@ function MessageBodyInner({
   collaboration,
   referenceImgUrl,
   activeArtifactId,
-  needsGmailConnect,
-  onConnectGmail,
-  needsAppConnect,
-  onConnectApp,
   onOpenArtifact,
   onOpenEditor,
   onPromptAction,
@@ -2131,6 +2289,7 @@ function MessageBodyInner({
   onStreamReveal,
 }: MessageBodyProps) {
   const { visibleText, isAnimating } = useSmoothStreamText(
+    msgId,
     text,
     streaming,
     onStreamReveal
@@ -2224,29 +2383,6 @@ function MessageBodyInner({
             <span>{copiedAllFiles ? "Copied All" : "Copy All Files"}</span>
           </button>
         </div>
-      )}
-
-      {needsAppConnect && onConnectApp ? (
-        <AppConnectCard
-          provider={needsAppConnect.provider}
-          appsLabel={needsAppConnect.appsLabel}
-          prompt={needsAppConnect.originalPrompt}
-          reason={needsAppConnect.reason}
-          onConnect={() =>
-            onConnectApp(needsAppConnect.provider, needsAppConnect.originalPrompt)
-          }
-        />
-      ) : (
-        needsGmailConnect &&
-        onConnectGmail && (
-          <AppConnectCard
-            provider="google"
-            appsLabel="Gmail"
-            prompt={needsGmailConnect.originalPrompt}
-            reason={needsGmailConnect.reason}
-            onConnect={() => onConnectGmail(needsGmailConnect.originalPrompt)}
-          />
-        )
       )}
 
       {segments.map((seg, idx) => {
@@ -2363,7 +2499,5 @@ export const MessageBody = memo(
     prev.generatedVideo === next.generatedVideo &&
     prev.collaboration === next.collaboration &&
     prev.activeArtifactId === next.activeArtifactId &&
-    prev.needsGmailConnect === next.needsGmailConnect &&
-    prev.needsAppConnect === next.needsAppConnect &&
     prev.referenceImgUrl === next.referenceImgUrl
 );

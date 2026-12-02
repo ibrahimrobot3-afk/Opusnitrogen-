@@ -209,16 +209,16 @@ export function SettingsModal({
 
         <div className="mt-3 flex items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3">
           <div className="flex items-center gap-2">
-            <span className="flex h-2.5 w-2.5 rounded-full bg-emerald-500 animate-pulse" />
+            <Zap className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
             <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">Gemini Free Tier Active</span>
           </div>
-          <span className="text-[11px] font-medium text-(--muted)">$0.00 / mo</span>
+          <span className="text-[11px] font-medium text-(--muted)">100% Free</span>
         </div>
 
         <div className="mt-3 rounded-2xl border border-(--hairline) bg-(--surface) p-4">
           <div className="text-sm font-semibold">opusAi Cloud Sync</div>
           <p className="mt-1 text-xs leading-relaxed text-(--muted)">
-            Full access to opusAi Code Specialist, Python sandbox verification, Gmail inbox lookup, live web grounding, and cross-device chat persistence.
+            Full access to opusAi Code Specialist, Python sandbox verification, live web grounding, and cross-device chat persistence.
           </p>
           <button
             type="button"

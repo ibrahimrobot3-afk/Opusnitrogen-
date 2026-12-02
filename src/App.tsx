@@ -9,6 +9,7 @@ import {
   ClipboardPaste,
   Code2,
   Copy,
+  Cpu,
   Download,
   Equal,
   FileDown,
@@ -20,13 +21,11 @@ import {
   GitBranch,
   GitCompareArrows,
   Globe,
-  Grid2x2,
   ImagePlus,
   Layers,
   ListFilter,
   Loader2,
   Lock,
-  Mail,
   MessageSquare,
   Mic,
   MicOff,
@@ -51,12 +50,9 @@ import {
 } from "lucide-react";
 import {
   auth,
-  clearGmailAccessToken,
-  connectGmailAccess,
   deleteAllUserAccountData,
   deleteUserChat,
   deleteUserProjectDoc,
-  getGmailAccessToken,
   loadUserChats,
   loadUserProfile,
   loadUserProjects,
@@ -67,10 +63,8 @@ import {
   signInWithApplePopup,
   signInWithGooglePopup,
   signOutAccount,
-  subscribeGmailToken,
 } from "./firebase";
 import { ArtifactPanel } from "./flame/ArtifactPanel";
-import { AppsHubModal } from "./flame/AppsHubModal";
 import {
   type ArtifactItem,
   getFirstPrimaryArtifact,
@@ -97,23 +91,7 @@ import {
   TIER_LABELS,
   TIERS,
 } from "./flame/constants";
-import {
-  clearExternalAppSessions,
-  connectMicrosoftAccount,
-  detectAppleMailOrMessagesIntent,
-  detectMicrosoftIntent,
-  type ExternalAppsStatus,
-  fetchAppleContextForPrompt,
-  fetchMicrosoftContextForPrompt,
-  getExternalAppsStatus,
-  subscribeExternalApps,
-} from "./flame/externalApps";
 import { FileConverterModal } from "./flame/FileConverterModal";
-import { GmailAuthError } from "./flame/gmail";
-import {
-  detectGoogleWorkspaceApps,
-  fetchGoogleWorkspaceContextForPrompt,
-} from "./flame/googleWorkspace";
 import { MessageBody } from "./flame/MessageBody";
 import { containsInappropriateLanguage, ENDED_CHAT_KIND_NOTICE } from "./flame/moderation";
 import { OpusStarburst } from "./flame/OpusStarburst";
@@ -156,10 +134,11 @@ import {
   readUploadedFile,
   uploadVideoWithProgress,
 } from "./flame/utils";
+import { CircuitBoardMaker } from "./flame/CircuitBoardMaker";
+import { SoftwareMakerView } from "./flame/SoftwareMakerView";
 import {
   ArtifactsWorkspaceView,
   CodeWorkspaceView,
-  OpusCodeWorkspaceView,
   ProjectsWorkspaceView,
 } from "./flame/WorkspaceViews";
 
@@ -229,6 +208,32 @@ function createBlankChat(projectId: string, temporary = false): ChatSession {
     updatedAt: Date.now(),
     temporary,
   };
+}
+
+function deriveQuickChatTitle(rawPrompt: string, fallbackFile?: string): string {
+  const cleaned = rawPrompt
+    .replace(/\[[^\]]+\]\s*/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^(?:please|hey|hi|hello|can you|could you|would you|help me|i need you to|i want you to|tell me how to|how do i|make me|build me|create me|write me|generate)\s+/i, "")
+    .replace(/^(?:a|an|the)\s+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) {
+    return (fallbackFile || "opusAi Workspace").slice(0, 48);
+  }
+  const words = cleaned
+    .replace(/[?!.,;:]+$/g, "")
+    .split(/\s+/)
+    .slice(0, 6);
+  const titleCased = words
+    .map((w, i) =>
+      i === 0 || w.length > 3
+        ? w.charAt(0).toUpperCase() + w.slice(1)
+        : w
+    )
+    .join(" ");
+  return (titleCased || "opusAi Workspace").slice(0, 48);
 }
 
 function createEmptyState(): FlameState {
@@ -310,15 +315,6 @@ function OpusWorkspaceApp() {
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgDraft, setEditingMsgDraft] = useState("");
 
-  const [gmailConnected, setGmailConnected] = useState<boolean>(() =>
-    Boolean(getGmailAccessToken())
-  );
-  const [gmailEnabled, setGmailEnabled] = useState(false);
-  const [appsHubOpen, setAppsHubOpen] = useState(false);
-  const [externalApps, setExternalApps] = useState<ExternalAppsStatus>(() =>
-    getExternalAppsStatus()
-  );
-
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -395,15 +391,19 @@ function OpusWorkspaceApp() {
   const prevChatIdRef = useRef<string>(state.cur);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const brandClickTrackerRef = useRef<{ count: number; lastAt: number }>({
     count: 0,
     lastAt: 0,
   });
+  const brandClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleStealthBrandClick = useCallback(
     (e: React.MouseEvent, normalAction?: () => void) => {
       if (e.altKey) {
         e.preventDefault();
+        if (brandClickTimerRef.current) clearTimeout(brandClickTimerRef.current);
         brandClickTrackerRef.current = { count: 0, lastAt: 0 };
         setStarkOpen(true);
         return;
@@ -412,13 +412,19 @@ function OpusWorkspaceApp() {
       const prev = brandClickTrackerRef.current;
       const count = now - prev.lastAt <= 650 ? prev.count + 1 : 1;
       brandClickTrackerRef.current = { count, lastAt: now };
+      if (brandClickTimerRef.current) clearTimeout(brandClickTimerRef.current);
       if (count >= 3) {
         e.preventDefault();
         brandClickTrackerRef.current = { count: 0, lastAt: 0 };
         setStarkOpen(true);
         return;
       }
-      normalAction?.();
+      if (normalAction) {
+        brandClickTimerRef.current = setTimeout(() => {
+          brandClickTimerRef.current = null;
+          normalAction();
+        }, 230);
+      }
     },
     []
   );
@@ -446,18 +452,6 @@ function OpusWorkspaceApp() {
       // Ignore
     }
   }, [dark]);
-
-  useEffect(() => {
-    return subscribeGmailToken((connected) => {
-      setGmailConnected(connected);
-    });
-  }, []);
-
-  useEffect(() => {
-    return subscribeExternalApps((status) => {
-      setExternalApps(status);
-    });
-  }, []);
 
 
 
@@ -608,7 +602,6 @@ function OpusWorkspaceApp() {
         } catch {
           // Ignore storage parse error
         }
-        clearExternalAppSessions();
         setFirebaseUser(null);
         setUserProfile(null);
         setNeedsOnboarding(false);
@@ -1101,10 +1094,62 @@ function OpusWorkspaceApp() {
     }
   };
 
+  const generateSmartChatTitle = async (
+    targetChatId: string,
+    expectedPlaceholderTitle: string,
+    userText: string,
+    assistantText: string
+  ) => {
+    const cleanUser = userText.replace(/\[[^\]]+\]\s*/g, " ").trim();
+    if (!cleanUser || cleanUser === "(image)" || cleanUser === "(file)") return;
+    try {
+      const titlePrompt = `Generate a concise, natural 2-to-5 word Title Case name for this chat based on what the user is building or working on (like Claude's sidebar titles: e.g. "React Task Manager", "Python Dijkstra Optimizer", "Fix Auth Token Bug", "STM32H7 Flight PCB"). Return ONLY JSON {"title":"Short Title"} with no quotes inside the value or trailing punctuation.\n\nUser: ${cleanUser.slice(
+        0,
+        700
+      )}\nAssistant: ${assistantText.slice(0, 350)}`;
+      const res = await fetch("/api/flame/json", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: titlePrompt, tier: "quick" }),
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as { data?: { title?: unknown } };
+      const rawTitle = typeof json.data?.title === "string" ? json.data.title : "";
+      const smartTitle = rawTitle
+        .replace(/^["'`]+|["'`]+$/g, "")
+        .replace(/[.!?:;]+$/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 52);
+      if (!smartTitle || smartTitle.length < 2) return;
+
+      setState((prev) => {
+        let updatedChat: ChatSession | undefined;
+        const nextChats = prev.chats.map((c) => {
+          if (c.id !== targetChatId) return c;
+          if (c.title !== expectedPlaceholderTitle) return c;
+          updatedChat = { ...c, title: smartTitle };
+          return updatedChat;
+        });
+        if (!updatedChat) return prev;
+        if (uidRef.current && !updatedChat.temporary && updatedChat.msgs.length > 0) {
+          void saveUserChat(uidRef.current, updatedChat);
+        }
+        return { ...prev, chats: nextChats };
+      });
+    } catch {
+      // Non-critical background smart title
+    }
+  };
+
   const persistFinishedChat = (targetChatId: string, chatsList: ChatSession[]) => {
     const uid = uidRef.current;
     if (!uid) return;
-    const chat = chatsList.find((c) => c.id === targetChatId);
+    const latestFromState = stateRef.current.chats.find((c) => c.id === targetChatId);
+    const fallbackChat = chatsList.find((c) => c.id === targetChatId);
+    const chat = latestFromState && latestFromState.msgs.length >= (fallbackChat?.msgs.length || 0)
+      ? latestFromState
+      : fallbackChat;
     if (!chat || chat.temporary || chat.msgs.length === 0) return;
     void saveUserChat(uid, chat);
   };
@@ -1120,10 +1165,10 @@ function OpusWorkspaceApp() {
       overrideEffort?: EffortLevel;
       newChat?: boolean;
       forceCouncil?: boolean;
+      forceInterrupt?: boolean;
       inlineAttachment?: PendingAttachment;
     }
   ) => {
-    if (busy) return;
     let trimmed = rawQuery.trim();
 
     const iqbalMatch = trimmed.match(/^\/iqbal(?:\s+([\s\S]+))?$/i);
@@ -1134,7 +1179,6 @@ function OpusWorkspaceApp() {
         if (textareaRef.current) {
           textareaRef.current.style.height = "auto";
         }
-        setState((prev) => ({ ...prev, mode: "iqbal", tier: 3, effort: "max" }));
         setStarkOpen(true);
         return;
       }
@@ -1153,6 +1197,15 @@ function OpusWorkspaceApp() {
       }
       setStarkOpen(true);
       return;
+    }
+
+    if (busyRef.current) {
+      if (options?.forceInterrupt) {
+        abortRef.current?.abort();
+        await new Promise((r) => setTimeout(r, 40));
+      } else {
+        return;
+      }
     }
 
     setActiveSection("chats");
@@ -1404,14 +1457,11 @@ function OpusWorkspaceApp() {
 
       lastUserTextForLearn = userMsg.text;
       updatedMsgs = [...updatedMsgs, userMsg];
-      const nextTitle =
-        baseChat.title === "New chat" || baseChat.title === "Temporary chat"
-          ? (
-              trimmed ||
-              attachedFiles[0]?.name ||
-              "opusAi Workspace"
-            ).slice(0, 48)
-          : baseChat.title;
+      const wasUntitled =
+        baseChat.title === "New chat" || baseChat.title === "Temporary chat";
+      const nextTitle = wasUntitled
+        ? deriveQuickChatTitle(trimmed, attachedFiles[0]?.name)
+        : baseChat.title;
 
       const assistantPlaceholder: ChatMessage = {
         id: assistantMsgId,
@@ -1603,7 +1653,7 @@ function OpusWorkspaceApp() {
             aspectRatio: aspect,
             duration,
             errorType: "generic",
-            error: "Please describe the video scene you want Veo to generate.",
+            error: "Please describe the motion video scene you want opusAi to create.",
           });
           return;
         }
@@ -1611,24 +1661,25 @@ function OpusWorkspaceApp() {
         updateVideoMessage(
           {
             status: "generating",
+            engine: "canvas-free",
             prompt: genPrompt,
             aspectRatio: aspect,
             duration,
-            statusMessage: "Submitting prompt to Veo (gemini-omni-1.2-flash)…",
+            statusMessage: "Generating free 60fps Canvas 2D motion scene with Gemini 4 Flash…",
           },
           {
             steps: [
               {
                 id: "route",
-                label: "Routing to Veo video generator",
+                label: "Routing to Free Motion Video Studio",
                 status: "done",
-                detail: `gemini-omni-1.2-flash · ${aspect} · ${duration}`,
+                detail: `Gemini 4 Flash Free · ${aspect} · ${duration}`,
               },
               {
                 id: "veo_gen",
-                label: "Rendering MP4 video",
+                label: "Synthesizing interactive 60fps animation",
                 status: "running",
-                detail: pendingImages[0] ? "Image-to-video" : "Text-to-video",
+                detail: "Canvas 2D Engine + WebM Export",
               },
             ],
           }
@@ -1642,46 +1693,47 @@ function OpusWorkspaceApp() {
             prompt: genPrompt,
             aspectRatio: aspect,
             duration,
-            image: pendingImages[0]
-              ? {
-                  data: pendingImages[0].base64,
-                  mimeType: pendingImages[0].mimeType,
-                }
-              : undefined,
           }),
         });
 
-        const startJson = (await startRes.json().catch(() => ({}))) as {
-          interactionId?: string;
+        const videoJson = (await startRes.json().catch(() => ({}))) as {
           status?: string;
+          engine?: "canvas-free";
+          title?: string;
+          summary?: string;
+          durationSec?: number;
+          fps?: number;
+          palette?: string[];
+          layersSummary?: string[];
+          drawFrameBody?: string;
           error?: string;
           errorType?: GeneratedVideoData["errorType"];
         };
 
-        if (!startRes.ok || !startJson.interactionId) {
+        if (!startRes.ok || !videoJson.drawFrameBody) {
           updateVideoMessage(
             {
               status: "failed",
               prompt: genPrompt,
               aspectRatio: aspect,
               duration,
-              errorType: startJson.errorType || "generic",
-              error: startJson.error || `Video generation failed (${startRes.status})`,
+              errorType: videoJson.errorType || "generic",
+              error: videoJson.error || `Motion video synthesis failed (${startRes.status})`,
             },
             {
               elapsedMs: Date.now() - startMs,
               steps: [
                 {
                   id: "route",
-                  label: "Routing to Veo video generator",
+                  label: "Routing to Free Motion Video Studio",
                   status: "done",
-                  detail: "gemini-omni-1.2-flash",
+                  detail: "Gemini 4 Flash Free",
                 },
                 {
                   id: "veo_gen",
-                  label: "Rendering MP4 video",
+                  label: "Synthesizing animation",
                   status: "done",
-                  detail: "Blocked",
+                  detail: "Failed",
                 },
               ],
             }
@@ -1689,116 +1741,54 @@ function OpusWorkspaceApp() {
           return;
         }
 
-        const interactionId = startJson.interactionId;
-        updateVideoMessage({
-          status: "generating",
-          interactionId,
-          prompt: genPrompt,
-          aspectRatio: aspect,
-          duration,
-          statusMessage: "Rendering frames & audio in Veo… this can take 20–90 seconds.",
-        });
-
-        const maxPolls = 75;
-        let finished = false;
-        for (let poll = 0; poll < maxPolls; poll++) {
-          await abortableWait(2500);
-          const statusRes = await fetch(
-            `/api/opus/video-status/${encodeURIComponent(interactionId)}`,
-            { signal: controller.signal }
-          );
-          const statusJson = (await statusRes.json().catch(() => ({}))) as {
-            status?: string;
-            videoUrl?: string;
-            mimeType?: string;
-            error?: string;
-            errorType?: GeneratedVideoData["errorType"];
-          };
-
-          if (statusJson.status === "completed" && statusJson.videoUrl) {
-            const elapsedMs = Date.now() - startMs;
-            updateVideoMessage(
-              {
-                status: "completed",
-                interactionId,
-                prompt: genPrompt,
-                aspectRatio: aspect,
-                duration,
-                videoUrl: statusJson.videoUrl,
-                mimeType: statusJson.mimeType || "video/mp4",
-              },
-              {
-                elapsedMs,
-                steps: [
-                  {
-                    id: "route",
-                    label: "Routing to Veo video generator",
-                    status: "done",
-                    detail: `gemini-omni-1.2-flash · ${aspect}`,
-                  },
-                  {
-                    id: "veo_gen",
-                    label: "Rendered 720p MP4 video",
-                    status: "done",
-                    detail: `${(elapsedMs / 1000).toFixed(1)}s`,
-                  },
-                ],
-                modelMeta: {
-                  model: "gemini-omni-1.2-flash",
-                  modelLabel: "Veo · Gemini Omni Flash",
-                  thinkingLevel: "VIDEO",
-                  taskType: "Video Generation",
-                  reason: "Routed to Veo for 720p MP4 generation",
-                },
-              }
-            );
-            finished = true;
-            break;
-          }
-
-          if (!statusRes.ok || statusJson.status === "failed") {
-            updateVideoMessage(
-              {
-                status: "failed",
-                interactionId,
-                prompt: genPrompt,
-                aspectRatio: aspect,
-                duration,
-                errorType: statusJson.errorType || "generic",
-                error: statusJson.error || "Video generation failed.",
-              },
-              {
-                elapsedMs: Date.now() - startMs,
-                steps: [
-                  {
-                    id: "route",
-                    label: "Routing to Veo video generator",
-                    status: "done",
-                  },
-                  {
-                    id: "veo_gen",
-                    label: "Rendering MP4 video",
-                    status: "done",
-                    detail: "Failed",
-                  },
-                ],
-              }
-            );
-            finished = true;
-            break;
-          }
-        }
-
-        if (!finished) {
-          updateVideoMessage({
-            status: "failed",
-            interactionId,
+        const elapsedMs = Date.now() - startMs;
+        updateVideoMessage(
+          {
+            status: "completed",
+            engine: "canvas-free",
             prompt: genPrompt,
             aspectRatio: aspect,
             duration,
-            errorType: "timeout",
-            error: "Video generation timed out while polling. Tap Retry to try again.",
-          });
+            title: videoJson.title || "Motion Scene",
+            summary: videoJson.summary || genPrompt.slice(0, 120),
+            durationSec: videoJson.durationSec || 8,
+            fps: videoJson.fps || 60,
+            palette: videoJson.palette,
+            layersSummary: videoJson.layersSummary,
+            drawFrameBody: videoJson.drawFrameBody,
+          },
+          {
+            elapsedMs,
+            steps: [
+              {
+                id: "route",
+                label: "Routing to Free Motion Video Studio",
+                status: "done",
+                detail: `Gemini 4 Flash Free · ${aspect}`,
+              },
+              {
+                id: "veo_gen",
+                label: "Rendered 60fps interactive motion clip",
+                status: "done",
+                detail: `${(elapsedMs / 1000).toFixed(1)}s · 100% Free`,
+              },
+            ],
+            modelMeta: {
+              model: "gemini-4-hydrogen",
+              modelLabel: "Gemini 4 Flash · Free Motion Studio",
+              thinkingLevel: "HIGH",
+              taskType: "Free Motion Video",
+              reason: "Generated 60fps procedural Canvas motion scene at $0 cost",
+            },
+          }
+        );
+        if (baseChat.title === "New chat" || baseChat.title === "Temporary chat") {
+          void generateSmartChatTitle(
+            chatId,
+            deriveQuickChatTitle(trimmed),
+            genPrompt,
+            videoJson.title || videoJson.summary || genPrompt
+          );
         }
       } catch (err) {
         const isAbort = (err as { name?: string })?.name === "AbortError";
@@ -1957,239 +1947,6 @@ function OpusWorkspaceApp() {
       );
     };
 
-    const requestedGoogleApps =
-      !useCouncil && !isVideoGenRequest
-        ? detectGoogleWorkspaceApps(lastUserTextForLearn, gmailEnabled)
-        : [];
-    const wantsGoogle = requestedGoogleApps.length > 0;
-    const wantsMicrosoft =
-      !useCouncil &&
-      !isVideoGenRequest &&
-      detectMicrosoftIntent(lastUserTextForLearn);
-    const wantsApple =
-      !useCouncil &&
-      !isVideoGenRequest &&
-      detectAppleMailOrMessagesIntent(lastUserTextForLearn);
-
-    const setAppConnectPrompt = (
-      provider: "google" | "microsoft" | "apple",
-      reason: string,
-      appsLabel?: string
-    ) => {
-      let snap: ChatSession[] = snapshotForApi.chats;
-      const introText =
-        provider === "microsoft"
-          ? "Connect your Microsoft 365 account so opusAi can read your Outlook mail, calendar, OneDrive files, and Microsoft Teams messages."
-          : provider === "apple"
-          ? "Connect your iCloud / Apple Mail account or import Apple Messages exports so opusAi can read your real messages."
-          : `Sign in with Google to grant read-only access to ${
-              appsLabel || "Google Workspace"
-            } so opusAi can read your real data.`;
-      setState((prev) => {
-        const nextChats = prev.chats.map((c) =>
-          c.id === chatId
-            ? {
-                ...c,
-                updatedAt: Date.now(),
-                msgs: c.msgs.map((m) =>
-                  m.id === assistantMsgId
-                    ? {
-                        ...m,
-                        text: introText,
-                        needsAppConnect: {
-                          provider,
-                          originalPrompt: lastUserTextForLearn,
-                          reason,
-                          appsLabel,
-                        },
-                        steps: [
-                          {
-                            id: `${provider}_connect`,
-                            label: `${
-                              provider === "microsoft"
-                                ? "Microsoft 365"
-                                : provider === "apple"
-                                ? "Apple Mail & Messages"
-                                : appsLabel || "Google Workspace"
-                            } access required`,
-                            status: "done" as const,
-                            detail: "Connect account to proceed",
-                          },
-                        ],
-                        elapsedMs: Date.now() - startMs,
-                      }
-                    : m
-                ),
-              }
-            : c
-        );
-        snap = nextChats;
-        return { ...prev, chats: nextChats };
-      });
-      setBusy(false);
-      abortRef.current = null;
-      persistFinishedChat(chatId, snap);
-    };
-
-    const collectedContexts: string[] = [];
-
-    // 1. Google Workspace (Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, Contacts, Forms, Meet, Classroom)
-    if (wantsGoogle) {
-      const googleToken = getGmailAccessToken();
-      if (!googleToken) {
-        if (!wantsMicrosoft && !wantsApple) {
-          setAppConnectPrompt(
-            "google",
-            "Sign in with Google to grant read-only access across Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, Contacts, Forms, Meet & Classroom.",
-            "Google Workspace"
-          );
-          return;
-        }
-      } else {
-        upsertStep({
-          id: "google_workspace",
-          label: "Checking Google Workspace apps",
-          status: "running",
-          detail: requestedGoogleApps.join(", "),
-        });
-        patchAssistantMessage();
-        try {
-          const gwData = await fetchGoogleWorkspaceContextForPrompt(
-            googleToken,
-            lastUserTextForLearn,
-            gmailEnabled
-          );
-          if (gwData.formattedContext) {
-            collectedContexts.push(gwData.formattedContext);
-          }
-          upsertStep({
-            id: "google_workspace",
-            label: "Read Google Workspace",
-            status: "done",
-            detail: gwData.summaryLabel || "Checked Google apps",
-          });
-          patchAssistantMessage();
-        } catch (gwErr) {
-          if (gwErr instanceof GmailAuthError) {
-            clearGmailAccessToken();
-            setAppConnectPrompt(
-              "google",
-              "Your Google Workspace authorization expired or lacks permission for all requested Google apps. Sign in with Google again to update permissions.",
-              "Google Workspace"
-            );
-            return;
-          }
-          const errDetail =
-            gwErr instanceof Error ? gwErr.message : "Google Workspace lookup failed";
-          upsertStep({
-            id: "google_workspace",
-            label: "Google Workspace lookup failed",
-            status: "done",
-            detail: errDetail,
-          });
-          patchAssistantMessage();
-          collectedContexts.push(
-            `GOOGLE WORKSPACE LOOKUP ERROR: ${errDetail}. Inform the user honestly and suggest refreshing Google permissions in Connected Apps.`
-          );
-        }
-      }
-    }
-
-    // 2. Microsoft 365 (Outlook Mail, Calendar, OneDrive, Teams Messages)
-    if (wantsMicrosoft || externalApps.microsoftConnected) {
-      if (wantsMicrosoft && !externalApps.microsoftConnected) {
-        if (!wantsGoogle && !wantsApple) {
-          setAppConnectPrompt(
-            "microsoft",
-            "Connect Microsoft 365 to let opusAi read Outlook Mail, Calendar, OneDrive files, and Microsoft Teams messages."
-          );
-          return;
-        }
-      } else if (externalApps.microsoftConnected && wantsMicrosoft) {
-        upsertStep({
-          id: "microsoft_365",
-          label: "Checking Microsoft 365",
-          status: "running",
-          detail: "Outlook, Calendar, OneDrive & Teams",
-        });
-        patchAssistantMessage();
-        try {
-          const msCtx = await fetchMicrosoftContextForPrompt(lastUserTextForLearn);
-          if (msCtx) collectedContexts.push(msCtx);
-          upsertStep({
-            id: "microsoft_365",
-            label: "Read Microsoft 365",
-            status: "done",
-            detail: externalApps.microsoftAccount || "Connected",
-          });
-          patchAssistantMessage();
-        } catch (msErr) {
-          const errDetail =
-            msErr instanceof Error ? msErr.message : "Microsoft lookup failed";
-          upsertStep({
-            id: "microsoft_365",
-            label: "Microsoft 365 lookup failed",
-            status: "done",
-            detail: errDetail,
-          });
-          patchAssistantMessage();
-          collectedContexts.push(`MICROSOFT 365 ERROR: ${errDetail}`);
-        }
-      }
-    }
-
-    // 3. Apple Mail (iCloud IMAP) & Apple Messages exports
-    if (
-      wantsApple ||
-      externalApps.appleMailConnected ||
-      externalApps.importedAppleNotesCount > 0
-    ) {
-      const hasAnyAppleSource =
-        externalApps.appleMailConnected || externalApps.importedAppleNotesCount > 0;
-      if (wantsApple && !hasAnyAppleSource) {
-        if (!wantsGoogle && !wantsMicrosoft) {
-          setAppConnectPrompt(
-            "apple",
-            "Connect iCloud Mail via Apple App-Specific Password or upload/paste Apple Messages exports in the Connected Apps hub."
-          );
-          return;
-        }
-      } else if (wantsApple && hasAnyAppleSource) {
-        upsertStep({
-          id: "apple_mail",
-          label: "Checking Apple Mail & Messages",
-          status: "running",
-          detail: externalApps.appleMailAccount || "Imported Apple threads",
-        });
-        patchAssistantMessage();
-        try {
-          const appleCtx = await fetchAppleContextForPrompt(lastUserTextForLearn);
-          if (appleCtx) collectedContexts.push(appleCtx);
-          upsertStep({
-            id: "apple_mail",
-            label: "Read Apple Mail & Messages",
-            status: "done",
-            detail: externalApps.appleMailAccount || "Session imports",
-          });
-          patchAssistantMessage();
-        } catch (appleErr) {
-          const errDetail =
-            appleErr instanceof Error ? appleErr.message : "Apple Mail lookup failed";
-          upsertStep({
-            id: "apple_mail",
-            label: "Apple Mail lookup failed",
-            status: "done",
-            detail: errDetail,
-          });
-          patchAssistantMessage();
-          collectedContexts.push(`APPLE MAIL ERROR: ${errDetail}`);
-        }
-      }
-    }
-
-    const connectedAppsContextStr =
-      collectedContexts.length > 0 ? collectedContexts.join("\n\n") : undefined;
-
     const hasHistoryCode = updatedMsgs.some(
       (m) =>
         /```|=>|<(?:(?:opus|flame)_)?artifact/i.test(m.text) ||
@@ -2203,7 +1960,6 @@ function OpusWorkspaceApp() {
       activeProject,
       hasVideoAttachment,
       userProfile,
-      connectedAppsContextStr,
       hasHistoryCode
     );
 
@@ -2551,6 +2307,14 @@ function OpusWorkspaceApp() {
       const builtArtifact = getFirstPrimaryArtifact(accumulated, assistantMsgId);
       if (builtArtifact) {
         setActiveArtifact(builtArtifact);
+      }
+      if (baseChat.title === "New chat" || baseChat.title === "Temporary chat") {
+        void generateSmartChatTitle(
+          chatId,
+          deriveQuickChatTitle(trimmed, readyAttachments[0]?.file?.name),
+          lastUserTextForLearn,
+          accumulated
+        );
       }
       if (!baseChat.temporary) {
         void learnFromExchange(lastUserTextForLearn, accumulated, snapshotForApi);
@@ -2972,8 +2736,9 @@ function OpusWorkspaceApp() {
   }> = [
     { id: "chats", label: "Chats", icon: MessageSquare },
     { id: "projects", label: "Projects", icon: FolderKanban },
-    { id: "code", label: "Code", icon: Code2 },
-    { id: "opusCode", label: "Opus Code", icon: Code2 },
+    { id: "opusCode", label: "Software Maker", icon: Code2 },
+    { id: "circuit", label: "Circuit Maker", icon: Cpu },
+    { id: "code", label: "Code History", icon: Code2 },
     { id: "artifacts", label: "Artifacts", icon: Layers },
   ];
 
@@ -3107,8 +2872,8 @@ function OpusWorkspaceApp() {
           </button>
         </div>
 
-        {/* Primary Pill Nav: Chats, Projects, Code, Artifacts */}
-        <nav className="space-y-1" aria-label="Workspace sections">
+        {/* Primary Pill Nav */}
+        <nav className="opus-menu-stagger space-y-1" aria-label="Workspace sections">
           {sidebarNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
@@ -3224,7 +2989,7 @@ function OpusWorkspaceApp() {
                     </button>
                   )}
 
-                  <div className="flex items-center opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                  <div className="opus-action-bar flex items-center opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                     <button
                       type="button"
                       title={chat.pinned ? "Unpin chat" : "Pin chat"}
@@ -3526,24 +3291,30 @@ function OpusWorkspaceApp() {
             key="opusCode"
             className="opus-page-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >
-            <OpusCodeWorkspaceView
-              onStartCodingPrompt={(prompt, isBlank) => {
-                if (isBlank || !prompt.trim()) {
-                  handleNewChat();
-                  setState((prev) => ({
-                    ...prev,
-                    mode: "code",
-                    tier: 4,
-                    effort: prev.effort === "max" ? "max" : "high",
-                  }));
-                  setTimeout(() => textareaRef.current?.focus(), 60);
-                  return;
-                }
+            <SoftwareMakerView
+              onSendToChat={(prompt, mode) => {
                 void sendPrompt(prompt, {
                   newChat: true,
-                  overrideMode: "code",
+                  overrideMode: mode || "code",
                   overrideTier: state.tier === 5 ? 5 : 4,
                   overrideEffort: state.effort === "max" ? "max" : "high",
+                });
+              }}
+            />
+          </div>
+        ) : activeSection === "circuit" ? (
+          <div
+            key="circuit"
+            className="opus-page-enter flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <CircuitBoardMaker
+              variant="workspace"
+              onSynthesizePrompt={(prompt, mode) => {
+                void sendPrompt(prompt, {
+                  newChat: true,
+                  overrideMode: mode,
+                  overrideTier: 4,
+                  overrideEffort: "high",
                 });
               }}
             />
@@ -3653,39 +3424,30 @@ function OpusWorkspaceApp() {
                   </div>
 
                   {/* Quick-access tool links on spacious screens */}
-                  <div className="mt-4 hidden md:flex flex-wrap items-center justify-center gap-4 text-xs font-medium text-(--muted)">
+                  <div className="opus-menu-stagger mt-4 hidden md:flex flex-wrap items-center justify-center gap-4 text-xs font-medium text-(--muted)">
                     <button
                       type="button"
-                      onClick={() => {
-                        setState((prev) => ({ ...prev, mode: "code", tier: 4 }));
-                        textareaRef.current?.focus();
-                      }}
+                      onClick={() => setActiveSection("opusCode")}
                       className="opus-press inline-flex items-center gap-1.5 hover:text-(--accent)"
                     >
                       <Code2 className="h-3.5 w-3.5" />
-                      <span>Code Specialist</span>
+                      <span>Software Maker</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setState((prev) => ({ ...prev, mode: "write" }));
-                        textareaRef.current?.focus();
-                      }}
+                      onClick={() => setActiveSection("circuit")}
                       className="opus-press inline-flex items-center gap-1.5 hover:text-(--accent)"
                     >
-                      <Pencil className="h-3.5 w-3.5" />
-                      <span>Pro Writing</span>
+                      <Cpu className="h-3.5 w-3.5" />
+                      <span>Circuit Maker</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setState((prev) => ({ ...prev, mode: "review", tier: 4 }));
-                        textareaRef.current?.focus();
-                      }}
+                      onClick={() => setStarkOpen(true)}
                       className="opus-press inline-flex items-center gap-1.5 hover:text-(--accent)"
                     >
-                      <Bug className="h-3.5 w-3.5" />
-                      <span>Find Bugs</span>
+                      <Zap className="h-3.5 w-3.5" />
+                      <span>Iqbal &amp; OS Lab</span>
                     </button>
                     <button
                       type="button"
@@ -3916,9 +3678,7 @@ function OpusWorkspaceApp() {
                       {msg.text ||
                       hasStepsOrThoughts ||
                       Boolean(msg.codeExecutions?.length) ||
-                      Boolean(msg.generatedVideo) ||
-                      Boolean(msg.needsGmailConnect) ||
-                      Boolean(msg.needsAppConnect) ? (
+                      Boolean(msg.generatedVideo) ? (
                         <>
                           <MessageBody
                             msgId={msg.id}
@@ -3934,32 +3694,6 @@ function OpusWorkspaceApp() {
                             collaboration={msg.collaboration}
                             referenceImgUrl={referenceImgUrl}
                             activeArtifactId={activeArtifact?.id}
-                            needsGmailConnect={msg.needsGmailConnect}
-                            onConnectGmail={async (originalPrompt) => {
-                              await connectGmailAccess();
-                              await sendPrompt(originalPrompt, {
-                                redo: true,
-                                redoTargetIdx: idx,
-                              });
-                            }}
-                            needsAppConnect={msg.needsAppConnect}
-                            onConnectApp={async (provider, originalPrompt) => {
-                              if (provider === "google") {
-                                await connectGmailAccess();
-                                await sendPrompt(originalPrompt, {
-                                  redo: true,
-                                  redoTargetIdx: idx,
-                                });
-                              } else if (provider === "microsoft") {
-                                await connectMicrosoftAccount();
-                                await sendPrompt(originalPrompt, {
-                                  redo: true,
-                                  redoTargetIdx: idx,
-                                });
-                              } else {
-                                setAppsHubOpen(true);
-                              }
-                            }}
                             onOpenArtifact={(artifact) => setActiveArtifact(artifact)}
                             onOpenEditor={(blob) => openEditorWithBlob(blob)}
                             onPromptAction={(prompt, overrideMode) =>
@@ -4017,7 +3751,7 @@ function OpusWorkspaceApp() {
                       )}
 
                       {!isStreamingLast && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1 text-(--muted)">
+                        <div className="opus-action-bar mt-1.5 flex flex-wrap items-center gap-1 text-(--muted)">
                           <button
                             type="button"
                             title="Copy"
@@ -4128,13 +3862,14 @@ function OpusWorkspaceApp() {
                             type="button"
                             title="Helpful"
                             onClick={() =>
-                              setFeedbackByMsgId((prev) => ({
-                                ...prev,
-                                [msg.id]:
-                                  prev[msg.id] === "up"
-                                    ? (undefined as unknown as "up")
-                                    : "up",
-                              }))
+                              setFeedbackByMsgId((prev) => {
+                                if (prev[msg.id] === "up") {
+                                  const next = { ...prev };
+                                  delete next[msg.id];
+                                  return next;
+                                }
+                                return { ...prev, [msg.id]: "up" };
+                              })
                             }
                             className={`opus-press grid h-8 w-8 place-items-center rounded-lg hover:bg-(--field) hover:text-(--ink) ${
                               feedback === "up" ? "text-(--accent)" : ""
@@ -4228,7 +3963,7 @@ function OpusWorkspaceApp() {
               {menuOpen && (
                 <div
                   ref={menuRef}
-                  className="flame-glass opus-panel-in absolute bottom-[calc(100%+4px)] left-3 sm:left-4 z-30 min-w-[260px] max-w-[calc(100vw-1.5rem)] max-h-[70dvh] overflow-y-auto rounded-[22px] p-1.5"
+                  className="flame-glass opus-menu-up opus-menu-stagger absolute bottom-[calc(100%+4px)] left-3 sm:left-4 z-30 min-w-[272px] max-w-[calc(100vw-1.5rem)] max-h-[70dvh] overflow-y-auto rounded-[22px] p-1.5"
                 >
                   <button
                     type="button"
@@ -4240,6 +3975,23 @@ function OpusWorkspaceApp() {
                   >
                     <ImagePlus className="h-4 w-4 text-(--muted)" />
                     <span>Upload files, MP4 video, images, PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setStarkOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-2.5 rounded-[14px] px-3 py-2.5 text-left text-sm hover:bg-(--field)"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Zap className="h-4 w-4 text-(--accent)" />
+                      <span>Iqbal, Circuit &amp; OS Lab</span>
+                    </span>
+                    <span className="rounded-md bg-(--accent)/15 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-(--accent)">
+                      /iqbal
+                    </span>
                   </button>
 
                   <button
@@ -4297,14 +4049,16 @@ function OpusWorkspaceApp() {
 
                   <hr className="my-1 border-t border-(--hairline)" />
 
-                  {(Object.keys(MODE_LABELS) as FlameMode[])
-                    .filter((modeKey) => modeKey !== "iqbal")
-                    .map((modeKey) => (
+                  {(Object.keys(MODE_LABELS) as FlameMode[]).map((modeKey) => (
                     <button
                       key={modeKey}
                       type="button"
                       onClick={() => {
-                        setState((prev) => ({ ...prev, mode: modeKey }));
+                        setState((prev) => ({
+                          ...prev,
+                          mode: modeKey,
+                          ...(modeKey === "iqbal" ? { tier: 3 as const, effort: "max" as const } : {}),
+                        }));
                         setMenuOpen(false);
                       }}
                       className={`flex w-full items-center justify-between rounded-[14px] px-3 py-2 text-left text-sm hover:bg-(--field) ${
@@ -4351,37 +4105,6 @@ function OpusWorkspaceApp() {
                       }`}
                     />
                     <span>{state.web ? "Web search: on" : "Web search: auto"}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      setAppsHubOpen(true);
-                    }}
-                    className="flex w-full items-center justify-between gap-2.5 rounded-[14px] px-3 py-2.5 text-left text-sm hover:bg-(--field)"
-                  >
-                    <span className="inline-flex items-center gap-2.5">
-                      <Grid2x2
-                        className={`h-4 w-4 ${
-                          gmailConnected ||
-                          externalApps.microsoftConnected ||
-                          externalApps.appleMailConnected ||
-                          externalApps.importedAppleNotesCount > 0
-                            ? "text-(--accent)"
-                            : "text-(--muted)"
-                        }`}
-                      />
-                      <span>Connected Apps, Mail &amp; Messages</span>
-                    </span>
-                    {(gmailConnected ||
-                      externalApps.microsoftConnected ||
-                      externalApps.appleMailConnected ||
-                      externalApps.importedAppleNotesCount > 0) && (
-                      <span className="text-[11px] font-semibold text-(--accent)">
-                        Active
-                      </span>
-                    )}
                   </button>
 
                   <button
@@ -4436,10 +4159,10 @@ function OpusWorkspaceApp() {
               >
                 <div className="opus-composer-glass rounded-[28px] border border-(--hairline) px-3.5 pt-3 pb-2.5">
                   {state.mode === "video" && (
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-(--hairline) bg-(--field) px-3 py-1.5 text-xs">
+                    <div className="opus-chip-pop mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-(--hairline) bg-(--field) px-3 py-1.5 text-xs">
                       <div className="flex items-center gap-2 font-medium text-(--ink)">
                         <Film className="h-3.5 w-3.5 text-(--accent)" />
-                        <span>Veo Video Generator</span>
+                        <span>Free Motion Video Studio</span>
                       </div>
                       <div className="flex items-center gap-1.5">
                         {(["16:9", "9:16"] as const).map((ratio) => (
@@ -4647,16 +4370,16 @@ function OpusWorkspaceApp() {
                         <span className="font-semibold text-(--accent)">
                           {currentEffort.label}
                         </span>
-                        <ChevronDown className="h-3.5 w-3.5" />
+                        <ChevronDown className={`opus-chevron h-3.5 w-3.5 ${modelMenuOpen ? "opus-chevron-open" : ""}`} />
                       </button>
 
                       {modelMenuOpen && (
                         <div
                           ref={modelMenuRef}
-                          className="flame-glass opus-panel-in absolute bottom-[calc(100%+10px)] left-0 z-30 w-[min(318px,calc(100vw-2rem))] rounded-[22px] p-2"
+                          className="flame-glass opus-menu-up opus-menu-stagger absolute bottom-[calc(100%+10px)] left-0 z-30 w-[min(318px,calc(100vw-2rem))] rounded-[22px] p-2"
                         >
                           <div className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-(--muted)">
-                            opusAi Model &amp; Router
+                            opusAi Free Router
                           </div>
                           {MODEL_PROFILES.map((profile) => {
                             const active = state.tier === profile.tierIndex;
@@ -4774,55 +4497,47 @@ function OpusWorkspaceApp() {
                       <span>{state.web ? "Web on" : "Web"}</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setAppsHubOpen(true)}
-                      title="Connect Google Workspace, Microsoft 365, and Apple Mail & Messages"
-                      className={`opus-press hidden sm:inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium whitespace-nowrap ${
-                        gmailEnabled ||
-                        externalApps.microsoftConnected ||
-                        externalApps.appleMailConnected ||
-                        externalApps.importedAppleNotesCount > 0
-                          ? "bg-(--accent)/15 text-(--accent)"
-                          : gmailConnected
-                          ? "text-(--ink) hover:bg-(--field)"
-                          : "text-(--muted) hover:bg-(--field) hover:text-(--ink)"
-                      }`}
-                    >
-                      <Grid2x2
-                        className={`h-3.5 w-3.5 ${
-                          gmailConnected ||
-                          externalApps.microsoftConnected ||
-                          externalApps.appleMailConnected
-                            ? "text-(--accent)"
-                            : ""
-                        }`}
-                      />
-                      <span>Apps &amp; Mail</span>
-                    </button>
-
                     {state.mode === "iqbal" ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          setState((prev) => ({
-                            ...prev,
-                            mode: "auto",
-                            tier: 0,
-                          }))
-                        }
-                        title="Iqbal Advanced Tech Mode active (Free Tier) · Click to exit"
-                        className="opus-press inline-flex h-8 items-center gap-1.5 rounded-full border border-cyan-400/35 bg-cyan-500/15 px-2.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25 whitespace-nowrap"
+                        onClick={() => setStarkOpen(true)}
+                        title="Iqbal Advanced Tech Mode active (Free Tier) · Click to open Foundry"
+                        className="opus-chip-pop opus-press inline-flex h-8 items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-800 whitespace-nowrap shadow-sm"
                       >
-                        <Zap className="h-3.5 w-3.5 text-cyan-300" />
+                        <Zap className="h-3.5 w-3.5 text-zinc-100" />
                         <span>{MODE_LABELS.iqbal}</span>
-                        <X className="h-3 w-3 opacity-80" />
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          aria-label="Exit Iqbal mode"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setState((prev) => ({
+                              ...prev,
+                              mode: "auto",
+                              tier: 0,
+                            }));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.stopPropagation();
+                              setState((prev) => ({
+                                ...prev,
+                                mode: "auto",
+                                tier: 0,
+                              }));
+                            }
+                          }}
+                          className="grid h-4 w-4 place-items-center rounded-full hover:bg-zinc-700"
+                        >
+                          <X className="h-3 w-3 opacity-80" />
+                        </span>
                       </button>
                     ) : state.mode !== "auto" && state.mode !== "code" ? (
                       <button
                         type="button"
                         onClick={() => setMenuOpen(true)}
-                        className="opus-press hidden sm:inline-flex h-8 items-center rounded-full bg-(--accent)/15 px-2.5 text-xs font-medium text-(--accent)"
+                        className="opus-chip-pop opus-press hidden sm:inline-flex h-8 items-center rounded-full bg-(--accent)/15 px-2.5 text-xs font-medium text-(--accent)"
                       >
                         {MODE_LABELS[state.mode]}
                       </button>
@@ -4895,11 +4610,11 @@ function OpusWorkspaceApp() {
         {/* Global Chat Search Modal (Ctrl+K) */}
         {searchModalOpen && (
           <div
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-16 backdrop-blur-xs"
+            className="opus-modal-backdrop fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-16 backdrop-blur-xs"
             onClick={() => setSearchModalOpen(false)}
           >
             <div
-              className="flame-glass w-full max-w-lg rounded-[24px] p-3 shadow-2xl"
+              className="flame-glass opus-modal-in w-full max-w-lg rounded-[24px] p-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
               role="dialog"
               aria-modal="true"
@@ -5211,38 +4926,33 @@ function OpusWorkspaceApp() {
         }}
       />
 
-      {/* Connected Apps, Mail & Messages Modal */}
-      <AppsHubModal
-        open={appsHubOpen}
-        googleConnected={gmailConnected}
-        googleAppsAlwaysOn={gmailEnabled}
-        onConnectGoogle={async () => {
-          await connectGmailAccess();
-        }}
-        onToggleGoogleAlwaysOn={(enabled) => setGmailEnabled(enabled)}
-        onClose={() => setAppsHubOpen(false)}
-      />
-
-      {/* Stealth Hardware & OS Foundry (Ctrl+Shift+X / Triple-click opusAi / /iqbal) */}
+      {/* Iqbal, Circuit & OS Foundry (Ctrl+Shift+X / Alt+Click / /iqbal) */}
       <StarkFoundryModal
         open={starkOpen}
         onClose={() => setStarkOpen(false)}
-        onSynthesizePrompt={(prompt, overrideMode) => {
+        onSynthesizePrompt={(prompt, overrideMode, opts) => {
           if (overrideMode === "iqbal") {
             setState((prev) => ({
               ...prev,
               mode: "iqbal",
-              tier: 3,
+              tier: opts?.forceCouncil ? 5 : 3,
               effort: "max",
             }));
             void sendPrompt(prompt, {
               overrideMode,
-              overrideTier: 3,
+              overrideTier: opts?.forceCouncil ? 5 : 3,
               overrideEffort: "max",
+              forceCouncil: opts?.forceCouncil,
+              forceInterrupt: true,
             });
             return;
           }
-          void sendPrompt(prompt, { overrideMode });
+          void sendPrompt(prompt, {
+            overrideMode,
+            overrideTier: 4,
+            overrideEffort: "high",
+            forceInterrupt: true,
+          });
         }}
       />
     </div>

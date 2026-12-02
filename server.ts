@@ -7,7 +7,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import type { Content, GenerateContentResponse, Part } from "@google/genai";
-import { registerExternalAppRoutes } from "./server/connectors.ts";
 import {
   calculateAgeFromBirthday,
 } from "./src/flame/ageGuard.ts";
@@ -19,7 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const FAST_MODEL = "gemini-3.5-flash-lite";
+const FAST_MODEL = "gemini-3.1-flash-lite";
 const THINK_MODEL = "gemini-4-hydrogen";
 const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
@@ -27,7 +26,7 @@ const TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 let hydrogenCooldownUntil = 0;
 
 const MODEL_LABELS: Record<string, string> = {
-  [FAST_MODEL]: "opusAi Fast · Gemini 3.5 Flash Lite (Free)",
+  [FAST_MODEL]: "opusAi Fast · Gemini 3.1 Flash Lite (Free)",
   [THINK_MODEL]: "opusAi Balanced · Gemini 4 Flash (Free)",
 };
 
@@ -263,20 +262,41 @@ function isCasualGreeting(text: string): boolean {
 
 type EffortSetting = "low" | "medium" | "high" | "max";
 
+function clampThinkingForModel(model: string, level: ThinkingLevel): ThinkingLevel {
+  if (model === THINK_MODEL) {
+    if (level === ThinkingLevel.MINIMAL) return ThinkingLevel.LOW;
+    if (level === ThinkingLevel.LOW || level === ThinkingLevel.MEDIUM || level === ThinkingLevel.HIGH) {
+      return level;
+    }
+    return ThinkingLevel.HIGH;
+  }
+  if (
+    level === ThinkingLevel.MINIMAL ||
+    level === ThinkingLevel.LOW ||
+    level === ThinkingLevel.MEDIUM ||
+    level === ThinkingLevel.HIGH
+  ) {
+    return level;
+  }
+  return ThinkingLevel.HIGH;
+}
+
 function applyEffortThinking(
   baseLevel: ThinkingLevel,
   effort: EffortSetting | undefined,
   model: string,
   pureGreeting: boolean
 ): ThinkingLevel {
-  if (pureGreeting) return ThinkingLevel.MINIMAL;
+  if (pureGreeting) {
+    return clampThinkingForModel(model, ThinkingLevel.MINIMAL);
+  }
   if (effort === "low") {
-    return model === THINK_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+    return clampThinkingForModel(model, model === THINK_MODEL ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL);
   }
   if (effort === "high" || effort === "max") {
-    return ThinkingLevel.HIGH;
+    return clampThinkingForModel(model, ThinkingLevel.HIGH);
   }
-  return baseLevel;
+  return clampThinkingForModel(model, baseLevel);
 }
 
 function selectModelAndThinking(
@@ -366,7 +386,7 @@ function selectModelAndThinking(
       THINK_MODEL,
       ThinkingLevel.LOW,
       "Video Analysis",
-      "Gemini 2.5 Flash selected for multimodal MP4 video understanding & timestamps"
+      "Gemini 4 Flash (Free) selected for multimodal MP4 video understanding & timestamps"
     );
   }
 
@@ -477,7 +497,7 @@ function selectModelAndThinking(
       THINK_MODEL,
       effort === "max" ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
       "Writing & Editorial",
-      "Chose Gemini 2.5 Flash for crisp, high-craft writing"
+      "Chose Gemini 4 Flash (Free) for crisp, high-craft writing"
     );
   }
   if (liveWeb) {
@@ -486,7 +506,7 @@ function selectModelAndThinking(
         THINK_MODEL,
         effort === "max" ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM,
         "Live Web Research",
-        "Chose Gemini 2.5 Flash with live Google Search grounding"
+        "Chose Gemini 4 Flash (Free) with live Google Search grounding"
       );
     }
     return make(
@@ -501,7 +521,7 @@ function selectModelAndThinking(
       THINK_MODEL,
       ThinkingLevel.HIGH,
       "opusAi Max Effort",
-      "Chose Gemini 2.5 Flash at Max Effort for thorough analysis"
+      "Chose Gemini 4 Flash (Free) at Max Effort for thorough analysis"
     );
   }
   if (substantive || hasAttachedFile) {
@@ -728,73 +748,68 @@ function buildToolsList(useWeb: boolean, urls: string[], useCodeExec = false) {
   return tools.length > 0 ? tools : undefined;
 }
 
-type VideoErrorType = "quota" | "safety" | "timeout" | "auth" | "generic";
+function pcm16Base64ToWavBase64(base64Data: string, mimeType = ""): { audioBase64: string; mimeType: string } {
+  const normalizedMime = mimeType.toLowerCase();
+  const isRawPcm =
+    !normalizedMime ||
+    normalizedMime.includes("audio/l16") ||
+    normalizedMime.includes("audio/pcm");
+  if (!isRawPcm) {
+    return { audioBase64: base64Data, mimeType };
+  }
 
-function classifyVideoError(err: unknown): {
-  status: number;
-  message: string;
-  errorType: VideoErrorType;
-} {
-  const formatted = formatGeminiError(err);
-  const lower = formatted.message.toLowerCase();
-  if (
-    formatted.status === 429 ||
-    /resource_exhausted|quota|rate limit|billing/i.test(lower)
-  ) {
-    return {
-      status: 429,
-      errorType: "quota",
-      message:
-        "Video generation quota or paid-tier billing limit reached. Veo (gemini-omni-1.2-flash) requires a billing-enabled paid Gemini API key in Settings > Secrets, or wait a moment and retry.",
-    };
+  const rateMatch = normalizedMime.match(/rate=(\d+)/);
+  const sampleRate = rateMatch ? Math.max(8000, Math.min(96000, Number(rateMatch[1]) || 24000)) : 24000;
+  const pcmBuf = Buffer.from(base64Data, "base64");
+  // Already has RIFF header
+  if (pcmBuf.length >= 12 && pcmBuf.subarray(0, 4).toString("ascii") === "RIFF") {
+    return { audioBase64: base64Data, mimeType: "audio/wav" };
   }
-  if (
-    formatted.status === 403 ||
-    formatted.status === 400 ||
-    formatted.status === 404 ||
-    /permission_denied|paid|api_key|api key|not enabled|unsupported|unavailable for this key|not_found/i.test(lower)
-  ) {
-    return {
-      status: formatted.status === 400 ? 400 : 403,
-      errorType: "auth",
-      message:
-        "Veo video generation (gemini-omni-1.2-flash) requires a paid Gemini API key with billing enabled. Select a paid key in Settings > Secrets to generate MP4 videos.",
-    };
-  }
-  if (/safety|blocked|prohibited|policy|harm|recitation/i.test(lower)) {
-    return {
-      status: 422,
-      errorType: "safety",
-      message:
-        "This video request was blocked by safety filters. Please adjust your prompt or reference image and retry.",
-    };
-  }
-  if (formatted.status === 504 || /timeout|timed out|deadline/i.test(lower)) {
-    return {
-      status: 504,
-      errorType: "timeout",
-      message: "Video generation timed out. Please retry your prompt.",
-    };
-  }
+
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcmBuf.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcmBuf.length, 40);
+
   return {
-    status: formatted.status,
-    errorType: "generic",
-    message: formatted.message,
+    audioBase64: Buffer.concat([header, pcmBuf]).toString("base64"),
+    mimeType: "audio/wav",
   };
 }
 
-interface CachedVideoEntry {
-  buffer: Buffer;
-  mimeType: string;
-  createdAt: number;
-}
-const generatedVideoCache = new Map<string, CachedVideoEntry>();
-
-function storeCachedVideo(id: string, buffer: Buffer, mimeType: string) {
-  generatedVideoCache.set(id, { buffer, mimeType, createdAt: Date.now() });
-  if (generatedVideoCache.size > 12) {
-    const oldestKey = generatedVideoCache.keys().next().value;
-    if (oldestKey) generatedVideoCache.delete(oldestKey);
+function parseLooseJson<T = Record<string, unknown>>(raw: string, fallback: T): T {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return fallback;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    const match = unfenced.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        return JSON.parse(match[0]) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
   }
 }
 
@@ -1055,14 +1070,16 @@ async function startServer() {
 
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           if (closed) return null;
-          const effectiveThinking =
+          const effectiveThinking = clampThinkingForModel(
+            targetModel,
             attempt > 0 && targetModel === FAST_MODEL
               ? isBuildOrDeep || body.effort === "high" || body.effort === "max"
                 ? ThinkingLevel.HIGH
                 : isHighCraftTask
                 ? ThinkingLevel.MEDIUM
                 : ThinkingLevel.MINIMAL
-              : targetThinking;
+              : targetThinking
+          );
 
           const firstActivityTimeoutMs =
             targetModel === THINK_MODEL
@@ -1753,14 +1770,16 @@ async function startServer() {
         let lastErr: unknown;
         const maxAttempts = 2;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const effectiveThinking =
+          const effectiveThinking = clampThinkingForModel(
+            targetModel,
             attempt > 0 && targetModel === FAST_MODEL
               ? isBuildOrDeep || body.effort === "high" || body.effort === "max"
                 ? ThinkingLevel.HIGH
                 : isHighCraftTask
                 ? ThinkingLevel.MEDIUM
                 : ThinkingLevel.MINIMAL
-              : targetThinking;
+              : targetThinking
+          );
           const timeoutMs =
             targetModel === THINK_MODEL
               ? isBuildOrDeep || hasVideo
@@ -1828,7 +1847,7 @@ async function startServer() {
         response: GenerateContentResponse;
         effectiveThinking: ThinkingLevel;
         parts: { thoughtText: string; answerText: string; codeExecs: CodeExecChunk[] };
-      };
+      } | null = null;
       try {
         callResult = await callModel(
           usedModel,
@@ -1857,7 +1876,6 @@ async function startServer() {
             syncErr = e2;
           }
         }
-        // @ts-expect-error assigned if retry succeeded
         if (!callResult) {
           const status = getErrorStatus(syncErr);
           if (status === 400 && (usedThinking === ThinkingLevel.XHIGH || shouldUseCodeExec || urls.length > 0)) {
@@ -1873,7 +1891,7 @@ async function startServer() {
             } catch (webFbErr) {
               if (usedModel !== FAST_MODEL && shouldFallbackSync(getErrorStatus(webFbErr))) {
                 usedModel = FAST_MODEL;
-                usedThinking = getFallbackThinkingSync();
+                usedThinking = clampThinkingForModel(usedModel, getFallbackThinkingSync());
                 usedReason = "Switched to opusAi Fast for speed";
                 callResult = await callModel(usedModel, usedThinking, false, false, false);
               } else {
@@ -1883,7 +1901,7 @@ async function startServer() {
           } else if (usedModel !== FAST_MODEL && shouldFallbackSync(status)) {
             hydrogenCooldownUntil = Date.now() + 15000;
             usedModel = FAST_MODEL;
-            usedThinking = getFallbackThinkingSync();
+            usedThinking = clampThinkingForModel(usedModel, getFallbackThinkingSync());
             usedReason = "Switched to opusAi Fast for speed";
             try {
               callResult = await callModel(usedModel, usedThinking, wantsLiveWeb, false, shouldUseCodeExec);
@@ -1905,6 +1923,9 @@ async function startServer() {
             throw syncErr;
           }
         }
+      }
+      if (!callResult) {
+        throw new Error("No response returned from Gemini.");
       }
 
       const response = callResult.response;
@@ -2077,30 +2098,43 @@ async function startServer() {
           ? `You are a master creative coder and digital painter. Output ONLY JSON {"title":"Short Title","drawScript":"..."} where drawScript is pure synchronous JavaScript body for a function draw(ctx, width, height) that paints an extraordinarily rich, layered, textured ${w}x${h} artwork on Canvas 2D matching style "${style}". Use rich multi-stop gradients, radial lighting, atmospheric glow, procedural textures/fbm noise, organic Bezier shapes, depth-of-field bokeh, shadows, and crisp highlights. Never use external URLs, fetch, DOM, or window.`
           : `You are a master vector illustrator. Output ONLY JSON {"title":"Short Title","svg":"<svg ...>...</svg>"} creating a studio-grade ${w}x${h} SVG (xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}") matching style "${style}". Include rich <defs> linearGradient/radialGradient/filter glow/clipPath, 4-plane depth, smooth Bezier curves, atmospheric lighting, and 70–150+ crafted shapes. Escape every & as &amp;. Zero scripts or external URLs.`;
 
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: THINK_MODEL,
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: `Create artwork: ${body.prompt.trim()}` }],
+      const runArt = async (model: string, thinking: ThinkingLevel) =>
+        withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: `Create artwork: ${body.prompt!.trim()}` }],
+              },
+            ],
+            config: {
+              systemInstruction: system,
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: clampThinkingForModel(model, thinking) },
             },
-          ],
-          config: {
-            systemInstruction: system,
-            responseMimeType: "application/json",
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          },
-        }),
-        24000
-      );
+          }),
+          24000
+        );
+
+      let response: GenerateContentResponse;
+      try {
+        response = await runArt(THINK_MODEL, ThinkingLevel.MEDIUM);
+      } catch (firstErr) {
+        const st = getErrorStatus(firstErr);
+        if (st === 429 || st === 503 || st === 504 || st === 404) {
+          response = await runArt(FAST_MODEL, ThinkingLevel.LOW);
+        } else {
+          throw firstErr;
+        }
+      }
 
       const raw = (response.text ?? "{}").trim();
-      const parsed = JSON.parse(raw) as {
+      const parsed = parseLooseJson<{
         title?: string;
         svg?: string;
         drawScript?: string;
-      };
+      }>(raw, {});
       res.json({
         title: parsed.title || "opusAi Artwork",
         width: w,
@@ -2137,12 +2171,7 @@ async function startServer() {
           contents: [
             {
               role: "user",
-              parts: [
-                {
-                  text: cleanText,
-                  speechMetadata: { style: "Warm, articulate, natural assistant voice" },
-                },
-              ],
+              parts: [{ text: cleanText }],
             },
           ],
           config: {
@@ -2157,13 +2186,18 @@ async function startServer() {
         20000
       );
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
+      const parts = response.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
+      const rawAudio = audioPart?.inlineData?.data;
+      if (!rawAudio) {
         res.status(502).json({ error: "No audio generated." });
         return;
       }
-      res.json({ audioBase64: base64Audio, mimeType: "audio/wav" });
+      const wrapped = pcm16Base64ToWavBase64(
+        rawAudio,
+        audioPart?.inlineData?.mimeType || ""
+      );
+      res.json({ audioBase64: wrapped.audioBase64, mimeType: wrapped.mimeType });
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -2693,7 +2727,7 @@ ${perspectives
     }
   });
 
-  // Start Veo / Gemini Omni Flash MP4 generation via Interactions API (background + poll)
+  // 100% Free Motion Video Synthesis (Canvas 2D + client WebM export, powered by Gemini 4 Flash Free)
   app.post("/api/opus/generate-video", async (req, res) => {
     const body = req.body as {
       prompt?: string;
@@ -2704,176 +2738,251 @@ ${perspectives
 
     const prompt = (body?.prompt || "").trim();
     if (!prompt) {
-      res.status(400).json({ error: "A prompt is required to generate a video." });
+      res.status(400).json({ error: "A prompt is required to generate a motion video." });
       return;
     }
 
+    const aspectRatio: "16:9" | "9:16" = body.aspectRatio === "9:16" ? "9:16" : "16:9";
+    const parsedDur = Number.parseInt(String(body.duration || "6s"), 10);
+    const durationSec = Number.isFinite(parsedDur) ? Math.max(4, Math.min(12, parsedDur)) : 6;
+    const durationLabel = `${durationSec}s`;
+
     try {
       const ai = getAiClient();
-      const input =
-        body.image?.data && body.image?.mimeType
-          ? [
-              {
-                type: "image" as const,
-                mime_type: body.image.mimeType,
-                data: body.image.data,
-              },
-              {
-                type: "text" as const,
-                text: prompt,
-              },
-            ]
-          : prompt;
-
-      const interaction = await ai.interactions.create({
-        model: "gemini-omni-1.2-flash",
-        input,
-        background: true,
-        store: true,
-        response_format: {
-          type: "video",
-          aspect_ratio: body.aspectRatio === "9:16" ? "9:16" : "16:9",
-          duration: body.duration || "8s",
-          resolution: "720p",
-        },
+      const parts: Part[] = [];
+      if (body.image?.data && body.image?.mimeType) {
+        parts.push({
+          inlineData: {
+            mimeType: body.image.mimeType,
+            data: body.image.data,
+          },
+        });
+      }
+      parts.push({
+        text: `Synthesize a rich ${durationSec}-second (${aspectRatio}) animated motion video script for: "${prompt}".${
+          body.image?.data ? " Match the palette, subject mood, and composition of the attached reference image." : ""
+        }`,
       });
+
+      const videoSystem = `You are a master motion-graphics director and HTML5 Canvas 2D shader/animation programmer.
+Output ONLY a valid JSON object matching this exact schema:
+{
+  "title": "Short atmospheric title (<= 48 chars)",
+  "summary": "1-2 sentence description of the scene motion, lighting, and camera choreography",
+  "palette": ["#hex1", "#hex2", "#hex3", "#hex4", "#hex5"],
+  "layersSummary": ["Sky/Backdrop", "Midground Parallax", "Hero Animated Subject", "Particles & Lighting", "Editorial Overlay"],
+  "drawFrameBody": "..."
+}
+
+CRITICAL RULES for drawFrameBody:
+- It is the body of a synchronous JavaScript function: function drawFrame(ctx, width, height, progress, timeSec, aspectRatio) { ... }
+- progress goes cleanly from 0 to 1 over the ${durationSec}-second loop; timeSec goes from 0 to ${durationSec}.
+- Always clear/fill the full canvas first on every frame (no stale trails unless drawn cleanly).
+- Use deterministic procedural math (Math.sin, Math.cos, seeded noise, smooth easing) so playback is deterministic and silky-smooth at 30–60fps when scrubbed to ANY progress value!
+- Render rich multi-stop gradients, layered parallax landscapes/geometry/characters matching the prompt, animated particles/sparkles/fog/light rays, subtle cinematic vignette, and smooth camera drift.
+- Never reference window, document, fetch, XMLHttpRequest, eval, Function, or external URLs. Use only ctx, width, height, progress, timeSec, aspectRatio, and standard JS Math.`;
+
+      const runMotionGen = async (model: string, thinking: ThinkingLevel) =>
+        withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              systemInstruction: videoSystem,
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: clampThinkingForModel(model, thinking) },
+            },
+          }),
+          30000,
+          "Motion video synthesis timed out. Please retry."
+        );
+
+      let response: GenerateContentResponse;
+      try {
+        response = await runMotionGen(THINK_MODEL, ThinkingLevel.MEDIUM);
+      } catch (firstErr) {
+        const st = getErrorStatus(firstErr);
+        if (st === 429 || st === 503 || st === 504 || st === 404) {
+          response = await runMotionGen(FAST_MODEL, ThinkingLevel.LOW);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const parsed = parseLooseJson<{
+        title?: string;
+        summary?: string;
+        palette?: unknown;
+        layersSummary?: unknown;
+        drawFrameBody?: string;
+      }>(response.text || "{}", {});
+
+      const drawFrameBody = typeof parsed.drawFrameBody === "string" ? parsed.drawFrameBody.trim() : "";
+      if (!drawFrameBody || drawFrameBody.length < 40) {
+        res.status(502).json({
+          error: "Motion scene script returned empty. Please retry with a slightly more descriptive prompt.",
+        });
+        return;
+      }
+
+      const palette = Array.isArray(parsed.palette)
+        ? parsed.palette.filter((c): c is string => typeof c === "string").slice(0, 6)
+        : ["#0f172a", "#38bdf8", "#a855f7", "#f472b6", "#f8fafc"];
+      const layersSummary = Array.isArray(parsed.layersSummary)
+        ? parsed.layersSummary.filter((l): l is string => typeof l === "string").slice(0, 6)
+        : ["Atmospheric Backdrop", "Parallax Motion", "Hero Focus", "Lighting & Bloom"];
 
       res.json({
-        interactionId: interaction.id,
-        status: interaction.status || "in_progress",
+        status: "completed",
+        engine: "canvas-free",
+        title: (parsed.title || prompt.slice(0, 44)).trim(),
+        summary: (parsed.summary || "Free-tier procedural motion scene synthesized by Gemini 4 Flash.").trim(),
+        aspectRatio,
+        duration: durationLabel,
+        durationSec,
+        fps: 30,
+        palette,
+        layersSummary,
+        drawFrameBody,
       });
     } catch (err) {
-      const classified = classifyVideoError(err);
-      res.status(classified.status).json({
-        error: classified.message,
-        errorType: classified.errorType,
-      });
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
-  // Poll Veo / Omni Flash background interaction status
-  app.get("/api/opus/video-status/:id", async (req, res) => {
-    const id = String(req.params.id || "").trim();
-    if (!id) {
-      res.status(400).json({ error: "Interaction ID is required." });
+  // Free-tier AI PCB & Schematic Co-Designer (Gemini 4 Flash Free)
+  app.post("/api/opus/generate-pcb", async (req, res) => {
+    const body = req.body as {
+      prompt?: string;
+      boardWidthMm?: number;
+      boardHeightMm?: number;
+      layersCount?: number;
+      currentSummary?: string;
+    };
+
+    const prompt = (body?.prompt || "").trim();
+    if (!prompt) {
+      res.status(400).json({ error: "Describe the circuit board or schematic you want to build." });
       return;
     }
+
+    const widthMm = Math.max(40, Math.min(240, Number(body.boardWidthMm) || 110));
+    const heightMm = Math.max(30, Math.min(180, Number(body.boardHeightMm) || 75));
+    const layersCount = body.layersCount === 2 || body.layersCount === 6 ? body.layersCount : 4;
 
     try {
       const ai = getAiClient();
-      const interaction = await ai.interactions.get(id);
-      const status = interaction.status || "in_progress";
+      const pcbSystem = `You are a Principal Hardware & PCB Layout Engineer. Output ONLY valid JSON defining a complete, physically sound PCB design within a ${widthMm}mm x ${heightMm}mm board outline (${layersCount}-layer stackup).
+Schema:
+{
+  "name": "Short board name (e.g. Flight Controller v2)",
+  "subtitle": "Concise hardware summary (MCU, rails, interfaces)",
+  "layersCount": ${layersCount},
+  "widthMm": ${widthMm},
+  "heightMm": ${heightMm},
+  "voltageIn": "5V USB-C PD",
+  "stackup": "1.6mm FR4 · ENIG · 1oz Cu · 50Ω diff",
+  "notes": "Key routing, decoupling, and thermal engineering notes",
+  "components": [
+    {
+      "id": "u1",
+      "refDes": "U1",
+      "kind": "mcu" | "power" | "usb" | "sensor" | "xtal" | "cap" | "res" | "inductor" | "mosfet" | "connector" | "led",
+      "value": "ESP32-S3-WROOM-1",
+      "footprint": "SMD-Module",
+      "x": 55,
+      "y": 38,
+      "w": 18,
+      "h": 18,
+      "rotation": 0,
+      "rail": "3V3",
+      "currentMa": 180,
+      "pins": ["GND", "3V3", "EN", "IO0", "TX", "RX", "D+", "D-"]
+    }
+  ],
+  "traces": [
+    {
+      "id": "t1",
+      "net": "3V3" | "5V_VBUS" | "GND" | "USB_DP" | "USB_DM" | "SPI_CLK" | "I2C_SDA" | "PWM_1" | string,
+      "layer": "top" | "bottom" | "power" | "gnd",
+      "widthMil": 10,
+      "points": [[20, 20], [35, 20], [35, 38]]
+    }
+  ]
+}
+Engineering constraints:
+- All component center coordinates (x, y) MUST stay safely inside [6..${widthMm - 6}, 6..${heightMm - 6}] and MUST NOT overlap another component's bounding box [x - w/2, y - h/2].
+- Always include decoupling capacitors (kind: "cap", 100nF/10uF) near every MCU/regulator, protection/ESD or USB/power input, and power indicator LED or test header.
+- Generate 6–14 realistic components and 8–18 orthogonal/45-degree Manhattan traces linking their real coordinates cleanly. Use widthMil >= 18 for power/GND nets and 6–10 for signal nets.`;
 
-      if (status === "completed") {
-        let videoBuffer: Buffer | null = null;
-        let mimeType = "video/mp4";
+      const userPrompt = [
+        `Design PCB: ${prompt}`,
+        body.currentSummary ? `Existing board context to upgrade/extend:\n${body.currentSummary.slice(0, 1500)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
 
-        const outVid = interaction.output_video as
-          | { data?: string; uri?: string; mime_type?: string }
-          | null
-          | undefined;
-
-        if (outVid?.mime_type) mimeType = outVid.mime_type;
-
-        if (outVid?.data) {
-          videoBuffer = Buffer.from(outVid.data, "base64");
-        } else if (outVid?.uri) {
-          const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
-          const dlRes = await fetch(outVid.uri, {
-            headers: {
-              "x-goog-api-key": apiKey,
-              "User-Agent": "aistudio-build",
+      const runPcbGen = async (model: string, thinking: ThinkingLevel) =>
+        withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            config: {
+              systemInstruction: pcbSystem,
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: clampThinkingForModel(model, thinking) },
             },
-          });
-          if (!dlRes.ok) {
-            throw new Error(`Failed to fetch generated video (${dlRes.status}).`);
-          }
-          const arr = await dlRes.arrayBuffer();
-          videoBuffer = Buffer.from(arr);
-        }
+          }),
+          30000
+        );
 
-        if (!videoBuffer || videoBuffer.length === 0) {
-          res.status(502).json({
-            status: "failed",
-            errorType: "generic",
-            error: "Video generation finished without playable MP4 data.",
-          });
-          return;
+      let response: GenerateContentResponse;
+      try {
+        response = await runPcbGen(THINK_MODEL, ThinkingLevel.MEDIUM);
+      } catch (firstErr) {
+        const st = getErrorStatus(firstErr);
+        if (st === 429 || st === 503 || st === 504 || st === 404) {
+          response = await runPcbGen(FAST_MODEL, ThinkingLevel.LOW);
+        } else {
+          throw firstErr;
         }
+      }
 
-        storeCachedVideo(id, videoBuffer, mimeType);
-        res.json({
-          status: "completed",
-          mimeType,
-          videoUrl: `/api/opus/video-file/${encodeURIComponent(id)}`,
-        });
+      const parsed = parseLooseJson<{
+        name?: string;
+        subtitle?: string;
+        layersCount?: number;
+        widthMm?: number;
+        heightMm?: number;
+        voltageIn?: string;
+        stackup?: string;
+        notes?: string;
+        components?: Array<Record<string, unknown>>;
+        traces?: Array<Record<string, unknown>>;
+      }>(response.text || "{}", {});
+
+      if (!Array.isArray(parsed.components) || parsed.components.length === 0) {
+        res.status(502).json({ error: "AI PCB designer returned an empty netlist. Please try a clearer hardware description." });
         return;
       }
 
-      if (status === "failed" || status === "cancelled") {
-        const rawErr = (
-          interaction as unknown as { error?: { message?: string } | string }
-        ).error;
-        const msg =
-          typeof rawErr === "string"
-            ? rawErr
-            : rawErr?.message || "Video generation failed.";
-        const classified = classifyVideoError(new Error(msg));
-        res.json({
-          status: "failed",
-          error: classified.message,
-          errorType: classified.errorType,
-        });
-        return;
-      }
-
-      res.json({ status });
-    } catch (err) {
-      const classified = classifyVideoError(err);
-      res.status(classified.status).json({
-        status: "failed",
-        error: classified.message,
-        errorType: classified.errorType,
+      res.json({
+        name: parsed.name || "Custom opusAi PCB",
+        subtitle: parsed.subtitle || prompt.slice(0, 80),
+        layersCount: parsed.layersCount || layersCount,
+        widthMm: parsed.widthMm || widthMm,
+        heightMm: parsed.heightMm || heightMm,
+        voltageIn: parsed.voltageIn || "5V USB-C",
+        stackup: parsed.stackup || `${layersCount}-Layer 1.6mm FR4 · ENIG`,
+        notes: parsed.notes || "Generated free with Gemini 4 Flash.",
+        components: parsed.components.slice(0, 32),
+        traces: Array.isArray(parsed.traces) ? parsed.traces.slice(0, 48) : [],
       });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
     }
-  });
-
-  // Serve generated MP4 video bytes with Range support (keeps API key strictly server-side)
-  app.get("/api/opus/video-file/:id", (req, res) => {
-    const id = String(req.params.id || "").trim();
-    const entry = generatedVideoCache.get(id);
-    if (!entry) {
-      res.status(404).json({ error: "Generated video expired or not found." });
-      return;
-    }
-
-    const total = entry.buffer.length;
-    res.setHeader("Content-Type", entry.mimeType || "video/mp4");
-    res.setHeader("Accept-Ranges", "bytes");
-    if (req.query.download === "1") {
-      res.setHeader("Content-Disposition", 'attachment; filename="opus-video.mp4"');
-    }
-
-    const range = req.headers.range;
-    if (range) {
-      const match = range.match(/bytes=(\d+)-(\d*)/);
-      if (match) {
-        const start = Number(match[1]);
-        const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
-        if (start >= total || end < start) {
-          res.status(416).setHeader("Content-Range", `bytes */${total}`).end();
-          return;
-        }
-        res.status(206);
-        res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
-        res.setHeader("Content-Length", String(end - start + 1));
-        res.end(entry.buffer.subarray(start, end + 1));
-        return;
-      }
-    }
-
-    res.setHeader("Content-Length", String(total));
-    res.end(entry.buffer);
   });
 
   // Transpile & statically syntax-check TypeScript/TSX/JavaScript/JSX cleanly using esbuild (no user code executed on server)
@@ -3031,8 +3140,6 @@ ${perspectives
       });
     }
   });
-
-  registerExternalAppRoutes(app);
 
   app.use(
     (

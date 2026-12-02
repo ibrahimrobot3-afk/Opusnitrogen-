@@ -762,7 +762,6 @@ export function buildSystemInstruction(
   activeProject?: ProjectWorkspace,
   hasVideoAttachment = false,
   profile?: Partial<UserProfile> | null,
-  connectedAppsContext?: string,
   hasHistoryCode = false
 ): string {
   const learned = state.learned.length
@@ -772,7 +771,6 @@ export function buildSystemInstruction(
   const lower = latestUserText.toLowerCase();
   const cleanGreeting =
     !hasVideoAttachment &&
-    !connectedAppsContext &&
     !hasHistoryCode &&
     /^(hi|hello|hey|yo|sup|hiya|howdy|good (morning|afternoon|evening)|what'?s up|how are you|thanks|thank you|thx|ok|okay|cool|nice|great|got it|bye|goodbye|test)[!?.]*$/.test(
       lower.trim()
@@ -855,11 +853,6 @@ export function buildSystemInstruction(
   ];
   if (ageAccessDirective) {
     sections.push(ageAccessDirective);
-  }
-  if (connectedAppsContext) {
-    sections.push(
-      `LIVE CONNECTED APPS, MAIL & MESSAGES CONTEXT (REAL USER DATA)\nYou have direct read-only access to the retrieved records below from the user's connected Google Workspace, Microsoft 365, and/or Apple Mail/Messages accounts. Answer the user's question directly and accurately using ONLY the real emails, files, events, tasks, contacts, and messages listed below. Never fabricate messages, events, or details not present in this block.\n\n${connectedAppsContext}`
-    );
   }
   if (nickname || userInstructions) {
     const profileParts: string[] = ["USER PROFILE & PREFERENCES"];

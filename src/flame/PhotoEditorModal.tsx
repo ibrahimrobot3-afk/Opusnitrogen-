@@ -100,8 +100,22 @@ export function PhotoEditorModal({
   const [studioMode, setStudioMode] = useState<"edit" | "generate">(blob ? "edit" : "generate");
 
   useEffect(() => {
-    if (blob) setStudioMode("edit");
-  }, [blob]);
+    if (!open) return;
+    setStudioMode(blob ? "edit" : "generate");
+  }, [open, blob]);
+
+  const sliderSnapRef = useRef<ImageEditState | null>(null);
+  const beginSliderUndo = useCallback(() => {
+    if (sliderSnapRef.current) return;
+    sliderSnapRef.current = edit;
+  }, [edit]);
+  const commitSliderUndo = useCallback(() => {
+    const snap = sliderSnapRef.current;
+    sliderSnapRef.current = null;
+    if (!snap) return;
+    setHistory((h) => [...h.slice(-19), snap]);
+    setRedoStack([]);
+  }, []);
 
   const commitEdit = useCallback((updater: (prev: ImageEditState) => ImageEditState) => {
     setEdit((prev) => {
@@ -293,7 +307,22 @@ export function PhotoEditorModal({
         cv.height = data.height || 1024;
         const ctx = cv.getContext("2d");
         if (!ctx) throw new Error("Canvas unavailable");
-        const paint = new Function("ctx", "width", "height", data.drawScript);
+        const paint = new Function(
+          "ctx",
+          "width",
+          "height",
+          "window",
+          "document",
+          "fetch",
+          "XMLHttpRequest",
+          "WebSocket",
+          "localStorage",
+          "sessionStorage",
+          "eval",
+          "Function",
+          "globalThis",
+          `"use strict";\n${data.drawScript}`
+        );
         paint(ctx, cv.width, cv.height);
         const out = await new Promise<Blob>((resolve, reject) =>
           cv.toBlob((b) => (b ? resolve(b) : reject(new Error("Encode failed"))), "image/png", 0.96)
@@ -882,6 +911,10 @@ Request: ${ins}`;
                     min={10}
                     max={90}
                     value={edit.bgTolerance}
+                    onPointerDown={beginSliderUndo}
+                    onPointerUp={commitSliderUndo}
+                    onPointerCancel={commitSliderUndo}
+                    onBlur={commitSliderUndo}
                     onChange={(e) =>
                       setEdit((p) => ({ ...p, bgTolerance: Number(e.target.value) }))
                     }
@@ -923,6 +956,10 @@ Request: ${ins}`;
                     min={0}
                     max={120}
                     value={edit.padding}
+                    onPointerDown={beginSliderUndo}
+                    onPointerUp={commitSliderUndo}
+                    onPointerCancel={commitSliderUndo}
+                    onBlur={commitSliderUndo}
                     onChange={(e) =>
                       setEdit((p) => ({ ...p, padding: Number(e.target.value) }))
                     }
@@ -939,6 +976,10 @@ Request: ${ins}`;
                     min={0}
                     max={160}
                     value={edit.cornerRadius}
+                    onPointerDown={beginSliderUndo}
+                    onPointerUp={commitSliderUndo}
+                    onPointerCancel={commitSliderUndo}
+                    onBlur={commitSliderUndo}
                     onChange={(e) =>
                       setEdit((p) => ({
                         ...p,
@@ -1025,6 +1066,10 @@ Request: ${ins}`;
                       max={s.max}
                       value={edit[s.key]}
                       aria-label={s.label}
+                      onPointerDown={beginSliderUndo}
+                      onPointerUp={commitSliderUndo}
+                      onPointerCancel={commitSliderUndo}
+                      onBlur={commitSliderUndo}
                       onChange={(e) =>
                         setEdit((prev) => ({
                           ...prev,
@@ -1052,6 +1097,10 @@ Request: ${ins}`;
                       step={s.key === "blur" ? 0.5 : 1}
                       value={edit.filters[s.key]}
                       aria-label={s.label}
+                      onPointerDown={beginSliderUndo}
+                      onPointerUp={commitSliderUndo}
+                      onPointerCancel={commitSliderUndo}
+                      onBlur={commitSliderUndo}
                       onChange={(e) =>
                         setEdit((prev) => ({
                           ...prev,

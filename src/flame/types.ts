@@ -9,7 +9,13 @@ export type FlameMode =
   | "iqbal";
 export type FlameTier = "auto" | "quick" | "default" | "complex" | "code" | "council";
 export type EffortLevel = "low" | "medium" | "high" | "max";
-export type SidebarSection = "chats" | "projects" | "code" | "opusCode" | "artifacts";
+export type SidebarSection =
+  | "chats"
+  | "projects"
+  | "code"
+  | "opusCode"
+  | "circuit"
+  | "artifacts";
 
 export interface UserProfile {
   ownerId: string;
@@ -64,10 +70,18 @@ export interface CodeExecutionBlock {
 
 export interface GeneratedVideoData {
   status: "generating" | "completed" | "failed";
+  engine?: "canvas-free" | "mp4";
   interactionId?: string;
+  title?: string;
+  summary?: string;
   prompt: string;
   aspectRatio?: "16:9" | "9:16";
   duration?: string;
+  durationSec?: number;
+  fps?: number;
+  palette?: string[];
+  layersSummary?: string[];
+  drawFrameBody?: string;
   videoUrl?: string;
   mimeType?: string;
   error?: string;
@@ -120,16 +134,6 @@ export interface ChatMessage {
   codeExecutions?: CodeExecutionBlock[];
   generatedVideo?: GeneratedVideoData;
   elapsedMs?: number;
-  needsGmailConnect?: {
-    originalPrompt: string;
-    reason?: string;
-  };
-  needsAppConnect?: {
-    provider: "google" | "microsoft" | "apple";
-    originalPrompt: string;
-    reason?: string;
-    appsLabel?: string;
-  };
   collaboration?: {
     perspectives: CollaborationPerspective[];
   };

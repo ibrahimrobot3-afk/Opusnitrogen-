@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -84,6 +84,15 @@ export function FileConverterModal({
   );
   const [imgMaxSide, setImgMaxSide] = useState<number>(0);
   const [imgQuality, setImgQuality] = useState<number>(90);
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(initialTitle);
+    setContent(initialText);
+    setSourceFormat(detectSourceFormat(initialTitle));
+    setStatus("");
+    setCopied(false);
+  }, [open, initialTitle, initialText]);
 
   if (!open) return null;
 

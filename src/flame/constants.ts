@@ -108,7 +108,7 @@ export const MODES: Record<FlameMode, string> = {
   code: "Code: opusAi Code Specialist with Claude coding skills. Architect cleanly, deliver 100% complete multi-file/drop-in runnable code with strict types, cross-file parity, edge-case guards, and tests, verify Python via sandbox execution when helpful, and provide exact run commands.",
   review: "Find Bugs: Staff Principal Engineer audit. Identify every logic bug, race condition, memory leak, null trap, and security hole by severity, then supply full fixed code + regression test.",
   image: "Image: Create multi-layered SVG illustrations, procedural Canvas 2D artwork, or live photo edits.",
-  video: "Generate video: Generate a 720p MP4 clip via Veo / Gemini Omni Flash from text prompt and optional reference image.",
+  video: "Generate motion video: Synthesize a free 60fps interactive Canvas 2D motion scene with WebM download using Gemini 4 Flash (Free Tier).",
   write: "Write: Master writer and editor. Deliver vivid, concise, publication-grade writing tailored to voice and audience with zero clichés.",
   iqbal: "Iqbal Advanced Tech (Free Tier): Maximum free-tier deep reasoning for super-complex systems, distributed architecture, compilers, cryptography, PCBs/Opus Nitrogen, and custom OS kernels.",
 };
@@ -283,15 +283,15 @@ export const MODEL_PROFILES: Array<{
   {
     tierIndex: 0,
     tier: "auto",
-    title: "Intelligent Router (Auto)",
-    modelName: "Gemini 3.5 Flash Lite + 4 Flash",
-    summary: "Automatically picks the best free-tier model & tools for code, writing, live web, or chat",
+    title: "Intelligent Router (Auto · Free)",
+    modelName: "Gemini 3.1 Flash Lite + 4 Flash (Free)",
+    summary: "Automatically picks the best free-tier model & tools for code, circuits, writing, live web, or chat",
   },
   {
     tierIndex: 1,
     tier: "quick",
     title: "opusAi Fast",
-    modelName: "gemini-3.5-flash-lite",
+    modelName: "gemini-3.1-flash-lite (Free)",
     summary: "Sub-second free tier replies for quick answers and edits",
   },
   {

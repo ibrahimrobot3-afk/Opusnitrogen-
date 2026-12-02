@@ -2,7 +2,6 @@ import { initializeApp } from "firebase/app";
 import {
   getAuth,
   GoogleAuthProvider,
-  linkWithPopup,
   onAuthStateChanged,
   OAuthProvider,
   signInWithPopup,
@@ -35,22 +34,6 @@ import type {
   UserProfile,
 } from "./flame/types";
 
-export const SCOPES = [
-  "https://www.googleapis.com/auth/gmail.readonly",
-  "https://www.googleapis.com/auth/drive.readonly",
-  "https://www.googleapis.com/auth/calendar.readonly",
-  "https://www.googleapis.com/auth/documents.readonly",
-  "https://www.googleapis.com/auth/spreadsheets.readonly",
-  "https://www.googleapis.com/auth/presentations.readonly",
-  "https://www.googleapis.com/auth/tasks.readonly",
-  "https://www.googleapis.com/auth/contacts.readonly",
-  "https://www.googleapis.com/auth/forms.body.readonly",
-  "https://www.googleapis.com/auth/forms.responses.readonly",
-  "https://www.googleapis.com/auth/meetings.space.readonly",
-  "https://www.googleapis.com/auth/classroom.courses.readonly",
-  "https://www.googleapis.com/auth/classroom.coursework.me.readonly",
-] as const;
-
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 const firestoreDatabaseId = (
@@ -60,65 +43,17 @@ export const db = firestoreDatabaseId
   ? getFirestore(app, firestoreDatabaseId)
   : getFirestore(app);
 
-// Clean Google Auth provider for instant, unblocked app sign-in
+// Standard Google Sign-In provider for app authentication
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
-
-// Google Workspace providers for accessing Gmail, Drive, Calendar, Docs, etc.
-export const workspaceProvider = new GoogleAuthProvider();
-SCOPES.forEach((scope) => workspaceProvider.addScope(scope));
-workspaceProvider.setCustomParameters({ prompt: "consent select_account" });
 
 export const appleProvider = new OAuthProvider("apple.com");
 appleProvider.addScope("email");
 appleProvider.addScope("name");
 appleProvider.setCustomParameters({ locale: "en" });
 
-// Strictly in-memory OAuth access token cache (never persisted to localStorage/sessionStorage)
-let cachedGmailAccessToken: string | null = null;
-let cachedGmailTokenExpiresAt = 0;
-const gmailTokenListeners = new Set<(connected: boolean) => void>();
-
-function notifyGmailTokenListeners(): void {
-  const connected = Boolean(getGmailAccessToken());
-  gmailTokenListeners.forEach((listener) => listener(connected));
-}
-
-export function setGmailAccessToken(token: string | null): void {
-  const clean = token?.trim() || null;
-  cachedGmailAccessToken = clean;
-  cachedGmailTokenExpiresAt = clean ? Date.now() + 50 * 60 * 1000 : 0;
-  notifyGmailTokenListeners();
-}
-
-export function getGmailAccessToken(): string | null {
-  if (!cachedGmailAccessToken) return null;
-  if (cachedGmailTokenExpiresAt && Date.now() > cachedGmailTokenExpiresAt) {
-    cachedGmailAccessToken = null;
-    cachedGmailTokenExpiresAt = 0;
-    return null;
-  }
-  return cachedGmailAccessToken;
-}
-
-export function clearGmailAccessToken(): void {
-  setGmailAccessToken(null);
-}
-
-export function subscribeGmailToken(
-  listener: (connected: boolean) => void
-): () => void {
-  gmailTokenListeners.add(listener);
-  listener(Boolean(getGmailAccessToken()));
-  return () => {
-    gmailTokenListeners.delete(listener);
-  };
-}
-
-onAuthStateChanged(auth, (user) => {
-  if (!user) {
-    clearGmailAccessToken();
-  }
+onAuthStateChanged(auth, () => {
+  // Keep auth listener active for Firebase session tracking
 });
 
 export enum OperationType {
@@ -231,64 +166,17 @@ function formatGoogleAuthError(err: unknown): Error {
     );
   }
   return new Error(
-    rawMsg || "Could not connect Google Workspace. Please allow popups and approve access."
+    rawMsg || "Could not complete Google sign-in. Please allow popups and try again."
   );
 }
 
 export async function signInWithGooglePopup(): Promise<User> {
   try {
     const cred = await signInWithPopup(auth, googleProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(cred);
-    if (credential?.accessToken) {
-      setGmailAccessToken(credential.accessToken);
-    }
     return cred.user;
   } catch (err) {
     throw formatGoogleAuthError(err);
   }
-}
-
-export async function connectGmailAccess(): Promise<string> {
-  const current = auth.currentUser;
-  const hasGoogleProvider = Boolean(
-    current?.providerData.some((p) => p.providerId === "google.com")
-  );
-
-  // Single-popup rule: never open a fallback popup after an await, or browsers block it.
-  if (current && !hasGoogleProvider) {
-    try {
-      const res = await linkWithPopup(current, workspaceProvider);
-      const token = GoogleAuthProvider.credentialFromResult(res)?.accessToken;
-      if (token) {
-        setGmailAccessToken(token);
-        return token;
-      }
-    } catch (err) {
-      const errToken = GoogleAuthProvider.credentialFromError(
-        err as Parameters<typeof GoogleAuthProvider.credentialFromError>[0]
-      )?.accessToken;
-      if (errToken) {
-        setGmailAccessToken(errToken);
-        return errToken;
-      }
-      throw formatGoogleAuthError(err);
-    }
-  } else {
-    try {
-      const cred = await signInWithPopup(auth, workspaceProvider);
-      const token = GoogleAuthProvider.credentialFromResult(cred)?.accessToken;
-      if (token) {
-        setGmailAccessToken(token);
-        return token;
-      }
-    } catch (err) {
-      throw formatGoogleAuthError(err);
-    }
-  }
-
-  throw new Error(
-    "Google did not return an access token. Please allow popups and check all requested permissions."
-  );
 }
 
 export async function signInWithApplePopup(): Promise<User> {
@@ -297,7 +185,6 @@ export async function signInWithApplePopup(): Promise<User> {
 }
 
 export async function signOutAccount(): Promise<void> {
-  clearGmailAccessToken();
   try {
     localStorage.removeItem("opus_local_session");
   } catch {
@@ -371,8 +258,16 @@ function sanitizeMessagesForFirestore(msgs: ChatMessage[]): Array<Record<string,
       clean.generatedVideo = {
         status: m.generatedVideo.status,
         prompt: m.generatedVideo.prompt,
+        ...(m.generatedVideo.engine ? { engine: m.generatedVideo.engine } : {}),
         ...(m.generatedVideo.aspectRatio ? { aspectRatio: m.generatedVideo.aspectRatio } : {}),
         ...(m.generatedVideo.duration ? { duration: m.generatedVideo.duration } : {}),
+        ...(typeof m.generatedVideo.durationSec === "number" ? { durationSec: m.generatedVideo.durationSec } : {}),
+        ...(typeof m.generatedVideo.fps === "number" ? { fps: m.generatedVideo.fps } : {}),
+        ...(m.generatedVideo.title ? { title: m.generatedVideo.title.slice(0, 120) } : {}),
+        ...(m.generatedVideo.summary ? { summary: m.generatedVideo.summary.slice(0, 400) } : {}),
+        ...(Array.isArray(m.generatedVideo.palette) ? { palette: m.generatedVideo.palette.slice(0, 6) } : {}),
+        ...(Array.isArray(m.generatedVideo.layersSummary) ? { layersSummary: m.generatedVideo.layersSummary.slice(0, 6) } : {}),
+        ...(m.generatedVideo.drawFrameBody ? { drawFrameBody: m.generatedVideo.drawFrameBody.slice(0, 22000) } : {}),
         ...(m.generatedVideo.error ? { error: m.generatedVideo.error } : {}),
         ...(m.generatedVideo.errorType ? { errorType: m.generatedVideo.errorType } : {}),
       };
@@ -487,7 +382,8 @@ export async function saveUserProfile(
         profile.mode === "write" ||
         profile.mode === "review" ||
         profile.mode === "image" ||
-        profile.mode === "video"
+        profile.mode === "video" ||
+        profile.mode === "iqbal"
           ? profile.mode
           : "auto",
       web: Boolean(profile.web),

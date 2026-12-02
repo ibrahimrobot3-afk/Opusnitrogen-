@@ -57,7 +57,7 @@ service cloud.firestore {
         && (!('brain' in data) || (data.brain is string && data.brain.size() <= 8000))
         && data.effort is string && data.effort in ['low', 'medium', 'high', 'max']
         && data.tier is int && data.tier >= 0 && data.tier <= 5
-        && data.mode is string && data.mode in ['auto', 'build', 'code', 'write', 'review', 'image', 'video']
+        && data.mode is string && data.mode in ['auto', 'build', 'code', 'write', 'review', 'image', 'video', 'iqbal']
         && data.web is bool
         && data.learn is bool
         && data.learned is list && data.learned.size() <= 40

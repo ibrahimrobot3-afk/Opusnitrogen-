@@ -14,7 +14,7 @@
         "brain": { "type": "string", "maxLength": 8000 },
         "effort": { "type": "string", "enum": ["low", "medium", "high", "max"] },
         "tier": { "type": "number" },
-        "mode": { "type": "string", "enum": ["auto", "build", "code", "write", "review", "image", "video"] },
+        "mode": { "type": "string", "enum": ["auto", "build", "code", "write", "review", "image", "video", "iqbal"] },
         "web": { "type": "boolean" },
         "learn": { "type": "boolean" },
         "learned": { "type": "array" },
